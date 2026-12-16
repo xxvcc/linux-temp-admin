@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -643,6 +642,23 @@ func TestRunPermanentInviteClearsSafetyExpiry(t *testing.T) {
 	}
 }
 
+type activationScheduleSystem struct {
+	revokeTestScheduleSystem
+	job schedule.AtJob
+}
+
+func (s *activationScheduleSystem) ScheduleAt(command string, deadline time.Time) (string, error) {
+	s.job = schedule.AtJob{ID: "1", Body: command + "\n", ScheduledAt: deadline}
+	return s.job.ID, nil
+}
+
+func (s *activationScheduleSystem) AtJobs() ([]schedule.AtJob, error) {
+	if s.job.ID == "" {
+		return nil, nil
+	}
+	return []schedule.AtJob{s.job}, nil
+}
+
 func TestRunInviteRollbackUsesStableIdentityOnceActivationMayStart(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -708,7 +724,7 @@ func TestRunInviteRollbackUsesStableIdentityOnceActivationMayStart(t *testing.T)
 			}
 			a.Scheduler = &schedule.Scheduler{
 				SystemdDir: filepath.Join(baseDir, "systemd"), InstallPath: installPath,
-				UnitPrefix: config.AutoRevokeUnitPrefix, Now: func() time.Time { return testNow }, Sys: revokeTestScheduleSystem{},
+				UnitPrefix: config.AutoRevokeUnitPrefix, Now: func() time.Time { return testNow }, Sys: &activationScheduleSystem{},
 			}
 			events := []string{}
 			runner := &inviteTimingRunner{
@@ -1038,13 +1054,12 @@ func TestManageUsersDisplayedNumberIsTheOneThatActs(t *testing.T) {
 // otherwise — so a fake row cannot reach it, which is exactly why the gate went
 // untested. The uid must be the real one or IsProtectedRevokeEntry refuses the
 // account as UID-tampered before the confirmation gets to be what is under test.
-func newRealAccount(t *testing.T, a *App, name string) int {
+func newRealAccount(t *testing.T, a *App, name string) *integrationtest.Account {
 	t.Helper()
 	const generation = "0123456789abcdef0123456789abcdef"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGenerationGECOSPrefix+generation, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd %s: %v: %s", name, err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGenerationGECOSPrefix+generation, name); err != nil {
+		t.Fatal(err)
 	}
 	pw, ok := mustUserLookup(t, name)
 	if !ok {
@@ -1057,7 +1072,7 @@ func newRealAccount(t *testing.T, a *App, name string) int {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return pw.UID
+	return fixture
 }
 
 // TestManageUsersRevokeRefusesWithoutTheFullName pins the merge's entire safety
@@ -1066,7 +1081,7 @@ func newRealAccount(t *testing.T, a *App, name string) int {
 // is refused. Delete the confirmation block from revoke and every other test
 // still passes; this one fails, because the account is really there to lose.
 func TestManageUsersRevokeRefusesWithoutTheFullName(t *testing.T) {
-	const name = "ltaconfirm1"
+	name := integrationtest.Name("ltaconfirm1")
 	a, _, errb := newManageApp(t, "1\nltaconfirm-typo\n")
 	a.Users = user.New()
 	newRealAccount(t, a, name)
@@ -1089,7 +1104,7 @@ func TestManageUsersRevokeRefusesWithoutTheFullName(t *testing.T) {
 // must open for the operator who actually names the account, or "the number is
 // how you revoke" would be a lie in the safe direction.
 func TestManageUsersRevokeDeletesOnceTheFullNameIsTyped(t *testing.T) {
-	const name = "ltaconfirm2"
+	name := integrationtest.Name("ltaconfirm2")
 	a, _, _ := newManageApp(t, "1\n"+name+"\n")
 	a.Users = user.New()
 	newRealAccount(t, a, name)
@@ -1219,14 +1234,13 @@ func TestManageUsersMissingRowIsSweptWithoutAPrompt(t *testing.T) {
 // The identity mismatch must also produce a diagnostic, even when it is the
 // only reason to refuse the operation.
 func TestRevokeRefusesAndReportsAUIDTamperedAccount(t *testing.T) {
-	const name = "ltatamper1"
+	name := integrationtest.Name("ltatamper1")
 	a, _, errb := newManageApp(t, "")
 	a.Users = user.New()
 
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", "linux-temp-admin temporary admin", name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", "linux-temp-admin temporary admin", name); err != nil {
+		t.Fatal(err)
 	}
 	pw, ok := mustUserLookup(t, name)
 	if !ok {

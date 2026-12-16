@@ -4,10 +4,11 @@ import (
 	"fmt"
 	"github.com/xxvcc/linux-temp-admin/internal/sshdconf"
 	"github.com/xxvcc/linux-temp-admin/internal/sysinfo"
+	"slices"
 	"strings"
 )
 
-// loginSummary is the confirmation prompt's one-line statement of how the
+// loginSummary is the confirmation prompt's description of how the
 // invitee will authenticate — and, when sshd has to be touched for that to work,
 // exactly which file will appear on the host. The operator should be able to see
 // the full cost of the YES they are about to type.
@@ -20,8 +21,8 @@ func (a *App) loginSummary(plan loginPlan, username string) string {
 		if a.SSHD != nil {
 			path = a.SSHD.FilePath(username)
 		}
-		return a.P.M("ssh 密钥；将为该账号写入 sshd 例外（全局策略不变）："+path,
-			"ssh key; a per-account sshd exception will be written (the global policy is untouched): "+path)
+		return a.P.M("SSH 密钥，账号专属 sshd 例外文件 "+path,
+			"SSH key with a per-account sshd exception in "+path) + "\n  " + a.sshdChanges(plan.report)
 	case plan.verified:
 		return a.P.M("ssh 密钥（已对照 sshd 有效配置验证）",
 			"ssh key (verified against the effective sshd config)")
@@ -29,6 +30,36 @@ func (a *App) loginSummary(plan loginPlan, username string) string {
 		return a.P.M("ssh 密钥（未验证："+plan.unverified+"）",
 			"ssh key (UNVERIFIED: "+plan.unverified+")")
 	}
+}
+
+// sshdChanges describes the actual policy concessions in the confirmation.
+// When Match Group is deferred we cannot name the account's exact blockers yet.
+func (a *App) sshdChanges(rep sysinfo.LoginReport) string {
+	if rep.OK() {
+		return a.P.M(
+			"真实用户组尚未确定。授权修复可能对该账号启用公钥、改用默认密钥路径、加入 Ed25519 或放宽用户和组白名单，并可能将 MFA 降为仅需公钥。",
+			"Group membership is pending. Repair may enable public keys, switch key paths, allow Ed25519, relax user or group allowlists, or replace MFA with a public key alone for this account.")
+	}
+	var changes []string
+	for _, blocker := range rep.Blockers {
+		switch blocker {
+		case sysinfo.BlockPubkeyDisabled:
+			changes = append(changes, "PubkeyAuthentication yes")
+		case sysinfo.BlockAuthorizedKeysFile:
+			changes = append(changes, "AuthorizedKeysFile .ssh/authorized_keys")
+		case sysinfo.BlockAuthMethods:
+			changes = append(changes, a.P.M(
+				"AuthenticationMethods 改为仅需公钥，原多因素认证 (MFA) 要求将不再适用",
+				"AuthenticationMethods publickey alone, removing any multi-factor (MFA) requirement"))
+		case sysinfo.BlockKeyAlgorithm:
+			changes = append(changes, rep.AlgoDirective+a.P.M(" 增加 ssh-ed25519", " adds ssh-ed25519"))
+		case sysinfo.BlockAllowUsers:
+			changes = append(changes, a.P.M("AllowUsers 放行此用户", "AllowUsers admits this user"))
+		case sysinfo.BlockAllowGroups:
+			changes = append(changes, a.P.M("AllowGroups 放行此用户的主组", "AllowGroups admits this user's primary group"))
+		}
+	}
+	return a.P.M("仅此账号将变更 ", "Changes for this account only include ") + strings.Join(changes, a.P.M("、", ", "))
 }
 
 // loginPlan is how the invitee will authenticate, decided against sshd's
@@ -124,6 +155,9 @@ func (a *App) planLogin(username string, wantPassword bool, fix string, yes bool
 		// its real memberships. Preserve an explicit repair authorization through that
 		// phase; confirmLogin will either discover no blocker, update report with the
 		// real fixable blockers, or fail closed before credentials are installed.
+		if fix == "yes" && a.SSHD != nil {
+			a.warnf("%s", a.sshdChanges(rep))
+		}
 		return loginPlan{
 			// Mirror the blocker path's a.SSHD == nil guard below. An unwired sshd
 			// manager must not travel as a repair authorization through the deferred
@@ -174,11 +208,12 @@ func (a *App) planLogin(username string, wantPassword bool, fix string, yes bool
 
 	switch fix {
 	case "yes":
+		a.warnf("%s", a.sshdChanges(rep))
 		return loginPlan{fixSSHD: true, report: rep}, true
 	case "no":
 		// The operator explicitly said leave sshd alone (--no-fix-sshd); a password
 		// is the natural alternative that honours that.
-		a.printSSHDFixHint(username, rep)
+		a.printSSHDFixHint()
 		if p, ok := a.offerPasswordFallback(cfg, username, interactive); ok {
 			return p, true
 		}
@@ -189,12 +224,13 @@ func (a *App) planLogin(username string, wantPassword bool, fix string, yes bool
 	if !interactive {
 		a.errorf("%s", a.P.M("非交互模式不会自动修改 sshd。确认要为该账号开启公钥登录请加 --fix-sshd（或改用 --password-login）。",
 			"a non-interactive run will not modify sshd. Pass --fix-sshd to enable a public-key login for this account, or use --password-login instead."))
-		a.printSSHDFixHint(username, rep)
+		a.printSSHDFixHint()
 		return loginPlan{}, false
 	}
 	a.warnf("%s", a.P.M(
 		"可以只为该账号写一个 sshd 例外（Match User 块），不改动全局策略，撤销时随账号一并删除。",
 		"A per-account sshd exception (a Match User block) can be written instead; it leaves the global policy untouched and is removed together with the account."))
+	a.warnf("%s", a.sshdChanges(rep))
 	enableKey, answered := a.promptYesNo(a.P.M("是否只为该账号开启公钥登录？[y/N]: ",
 		"Enable a public-key login for this account only? [y/N]: "), false)
 	if !answered {
@@ -207,7 +243,7 @@ func (a *App) planLogin(username string, wantPassword bool, fix string, yes bool
 	if p, ok := a.offerPasswordFallback(cfg, username, interactive); ok {
 		return p, true
 	}
-	a.printSSHDFixHint(username, rep)
+	a.printSSHDFixHint()
 	return loginPlan{}, false
 }
 
@@ -268,8 +304,20 @@ func (a *App) confirmLogin(username string, groups []string, plan *loginPlan) bo
 		a.reportUncertainty(rep)
 		return true
 	case plan.fixSSHD && rep.Fixable():
-		// The exception must lift the blockers the REAL account has, not the ones the
-		// predicted one did.
+		// A known plan authorizes only the changes shown. Only an explicit repair
+		// deferred for Match Group had the full range of possible changes disclosed.
+		if !plan.report.OK() {
+			for _, blocker := range rep.Blockers {
+				if !plan.report.Has(blocker) {
+					a.errorf("%s", a.P.M("复核时发现摘要未列出的 sshd 变更，拒绝扩大授权。",
+						"The sshd repair needs a change outside the confirmed plan. Refusing to expand the grant."))
+					a.reportBlockers(rep)
+					return false
+				}
+			}
+		} else {
+			a.warnf("%s", a.sshdChanges(rep))
+		}
 		plan.report = rep
 		return true
 	default:
@@ -318,6 +366,9 @@ func (a *App) reportBlockers(rep sysinfo.LoginReport) {
 		case sysinfo.BlockDenyGroups:
 			msg = a.P.M("sshd 的 DenyGroups 明确拒绝该账号的用户组（"+detail+"）",
 				"sshd's DenyGroups explicitly denies the account's group ("+detail+")")
+		case sysinfo.BlockRefuseConnection:
+			msg = a.P.M("sshd 明确拒绝连接（RefuseConnection yes）",
+				"sshd explicitly refuses the connection (RefuseConnection yes)")
 		}
 		a.errorf("  - %s", msg)
 	}
@@ -441,33 +492,31 @@ func uncertainReason(rep sysinfo.LoginReport) string {
 	return "the effective sshd config could not be read"
 }
 
-// printSSHDFixHint prints the manual change that would make the effective config
-// admit this account's key, for an operator who would rather do it themselves.
-//
-// It renders the same per-account Match block the tool would have written, not a
-// global directive. The blocker is often something other than the pubkey switch
-// (a redirected AuthorizedKeysFile, an AuthenticationMethods demanding a second
-// factor), so a canned "set PubkeyAuthentication yes" would both fail to fix it
-// and talk the operator into lowering the baseline for every other account on
-// the host — the exact opposite of what this tool promises.
-//
-// reload, never restart: a restart drops the session they are typing into.
-func (a *App) printSSHDFixHint(username string, rep sysinfo.LoginReport) {
-	block, err := sshdconf.MatchBlock(username, []string{username}, rep)
-	if err != nil {
-		// Nothing renderable (an explicit deny rule): the blockers were already
-		// reported, and no per-account block would lift them anyway.
-		return
+// The effective probe checks only a username. Rescan for connection-scoped
+// rules after writing the exception and preserve uncertainty from either read.
+func (a *App) applySSHDGrant(plan *loginPlan, res sshdconf.GrantResult) {
+	final, _ := a.withUnverifiableMatch(res.Report, true)
+	for _, reason := range plan.report.Unverifiable {
+		if !slices.Contains(final.Unverifiable, reason) {
+			final.Unverifiable = append(final.Unverifiable, reason)
+		}
 	}
-	a.warnf("%s", a.P.M("未创建任何账号。若要手动只为该账号开启（请保留一个已登录的 root 会话）：",
-		"nothing was created. To enable it by hand for this account only (keep a logged-in root session open):"))
-	a.warnf("  cat > %s <<'EOF'", sshdconf.New().FilePath(username))
-	for _, line := range strings.Split(strings.TrimRight(block, "\n"), "\n") {
-		a.warnf("  %s", line)
+	plan.report = final
+	a.reportUncertainty(final)
+	plan.verified = res.Reloaded && final.Certain()
+	plan.unverified = uncertainReason(final)
+	if !res.Reloaded {
+		plan.unverified = "sshd could not be asked to re-read its configuration; reload it yourself"
+		a.warnf("%s", a.P.M(
+			"无法请求 sshd 重新读取配置。请保留管理会话，先检查配置，再按本机服务管理方式 reload 常驻 sshd。",
+			"Could not request an sshd reload. Keep an admin session open and validate the configuration before reloading any persistent sshd with the host's service manager."))
 	}
-	a.warnf("  EOF")
-	a.warnf("  sshd -t && systemctl reload ssh   # %s",
-		a.P.M("reload 而非 restart：现有会话不受影响", "reload, not restart: live sessions survive"))
-	a.warnf("  sshd -T -C user=%s   # %s", username,
-		a.P.M("确认已生效", "confirm it took effect"))
+}
+
+// Hand-written files in our namespace are removed as stale before account
+// creation. A generated name can also change between attempts.
+func (a *App) printSSHDFixHint() {
+	a.warnf("%s", a.P.M(
+		"未创建账号。请先核对 SSH 策略。若允许上述例外，请重新邀请并明确选择 --fix-sshd。受管文件会在复用用户名或撤销时清理，请勿手动写入。随机用户名重试时会变化。",
+		"No account was created. Review the SSH policy before retrying with --fix-sshd. Do not edit managed files by hand. Reuse or revocation removes them, and generated usernames change on retry."))
 }

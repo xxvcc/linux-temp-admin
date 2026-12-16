@@ -132,7 +132,9 @@ func (m *Manager) Remove(user string) error {
 		return fmt.Errorf("refusing sudoers removal for invalid username %q", user)
 	}
 	path := m.FilePath(user)
-	if err := m.removeFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	// The durable remover handles an absent file. Do not suppress a wider
+	// failure (e.g. an unsuccessful directory sync) that wraps ENOENT.
+	if err := m.removeFile(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove sudo grant %s: %w", path, err)
 	}
 	return nil

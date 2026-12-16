@@ -38,6 +38,18 @@ func (m *Manager) preflightSequentialAccountCreation(name string, reservedID int
 	return m.ensureSubordinateIDsAbsent(name, reservedID)
 }
 
+// VerifyPromotionGroup rechecks the private group before recovery may turn
+// a pending account into a generation-bound deletion witness.
+func (m *Manager) VerifyPromotionGroup(expected Passwd) error {
+	if err := validateMutationName(expected.Name); err != nil {
+		return err
+	}
+	if expected.UID < minAllocatableID || !validate.AccountID(expected.UID) {
+		return fmt.Errorf("invalid account UID for promotion recovery")
+	}
+	return m.preflightPrivateGroupRemoval(expected)
+}
+
 // preflightPrivateGroupRemoval proves that the same-name, same-GID private
 // group created by useradd -U still has its original empty shape. The account
 // remains alive during this check, so its own primary-GID reference is allowed;
@@ -77,6 +89,9 @@ func (m *Manager) ReconcileAccountDatabaseAfterDeletion(name string, uid, gid in
 	// GID could authorize removing a group this tool never created.
 	if removePrivateGroup && (!validate.AccountID(gid) || gid < minAllocatableID) {
 		return fmt.Errorf("refusing to authorize private-group removal for out-of-range GID %d", gid)
+	}
+	if removePrivateGroup && uid != gid {
+		return fmt.Errorf("sequential account identity %s is not a UID/GID pair", name)
 	}
 	absent, err := m.deletionState(name, nil, nil)
 	if err != nil {

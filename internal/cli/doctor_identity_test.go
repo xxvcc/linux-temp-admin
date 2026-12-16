@@ -15,6 +15,21 @@ import (
 	"github.com/xxvcc/linux-temp-admin/internal/user"
 )
 
+func TestDoctorDoesNotSuggestCompactForPendingDelivery(t *testing.T) {
+	a, _, errb := newTestApp(t, "")
+	rec := registry.Record{User: "xxvcc-missing1", UID: 1001, Port: 22,
+		IdentityBound: true, Generation: "0123456789abcdef0123456789abcdef"}
+	setTestRegistryRecord(t, a, rec)
+	if err := a.Registry.BeginDelivery(rec); err != nil {
+		t.Fatal(err)
+	}
+	a.LookupUser = func(string) (user.Passwd, bool, error) { return user.Passwd{}, false, nil }
+	a.doctorRegisteredAccountIdentity(rec)
+	if got := errb.String(); !strings.Contains(got, "use revoke") || strings.Contains(got, "--compact") {
+		t.Fatalf("conflicting recovery advice: %q", got)
+	}
+}
+
 func TestDoctorReportsUnsafeLiveAccountGID(t *testing.T) {
 	requireRootRegistryFixture(t)
 	const (
@@ -384,6 +399,33 @@ func TestStatusReportsQuarantineFieldsAfterExternalAccountRemoval(t *testing.T) 
 	if !strings.Contains(got, "identity=deletion-recovery-absent") ||
 		!strings.Contains(got, "quarantine-until="+rec.QuarantineUntil+" unit="+rec.QuarantineUnit) {
 		t.Fatalf("status hid absent quarantine recovery: %q", got)
+	}
+}
+
+func TestQuarantinePreservesFinalizerWithoutPreservingGrants(t *testing.T) {
+	const name = "xxvcc-quarantine-grant"
+	const generation = "0123456789abcdef0123456789abcdef"
+	a, out, _ := newTestApp(t, "")
+	rec := registry.Record{
+		User: name, UID: 1001, Port: 22, Generation: generation, IdentityBound: true,
+		DeletionStarted: true, SequentialID: true,
+		QuarantineUntil: a.Now().UTC().Add(time.Minute).Format(time.RFC3339),
+		QuarantineUnit:  config.QuarantineUnitPrefix + name,
+	}
+	setTestRegistryRecord(t, a, rec)
+	a.LookupUser = func(string) (user.Passwd, bool, error) {
+		return user.Passwd{Name: name, UID: 1001, GID: 1001, GECOS: config.ManagedGenerationGECOSPrefix + generation,
+			Home: "/home/" + name, Shell: "/bin/sh"}, true, nil
+	}
+	if keep, err := a.accountIsOursAndLive(name); err != nil || keep {
+		t.Errorf("quarantine should not keep grants: keep=%v err=%v", keep, err)
+	}
+	if keep, err := a.accountNeedsAutoRevoke(name); err != nil || !keep {
+		t.Errorf("quarantine must keep finalizer: keep=%v err=%v", keep, err)
+	}
+	a.doctorRegisteredAccountIdentity(rec)
+	if strings.Contains(out.String(), "a persistent task will") {
+		t.Error("doctor promised a finalizer before checking the scheduler")
 	}
 }
 

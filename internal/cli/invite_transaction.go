@@ -3,6 +3,8 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"time"
+
 	"github.com/xxvcc/linux-temp-admin/internal/config"
 	"github.com/xxvcc/linux-temp-admin/internal/expiry"
 	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
@@ -10,7 +12,6 @@ import (
 	"github.com/xxvcc/linux-temp-admin/internal/sshkey"
 	"github.com/xxvcc/linux-temp-admin/internal/user"
 	"github.com/xxvcc/linux-temp-admin/internal/validate"
-	"time"
 )
 
 // inviteTransaction keeps the durable and in-memory witnesses for a single
@@ -50,6 +51,8 @@ type inviteTransaction struct {
 }
 
 func newInviteTransaction(a *App, plan invitePlan) *inviteTransaction {
+	// A menu process can have replaced the stable command in a previous action.
+	a.stableCommandReplaced = false
 	return &inviteTransaction{
 		a: a, invitePlan: plan,
 		sudoRemovalConfirmed:    true,
@@ -100,17 +103,24 @@ func (tx *inviteTransaction) preflightAndGenerateCredentials() bool {
 		return false
 	}
 
+	if err := a.Registry.CheckDeliveryAbsent(tx.username); err != nil {
+		a.errorf("%s: %v", a.P.M("请核查上次交付状态，拒绝复用账号名", "verify the previous delivery before reusing this account name"), err)
+		return false
+	}
 	// Both secrets are generated before anything is created, so a generation
 	// failure cannot leave a half-made account behind. Exactly one is issued: a
 	// key account has password authentication disabled, and a password account is
 	// never given a key it could not use.
 	if tx.login.password {
 		p, err := a.RandPassword(passwordLen)
+		tx.password = p // clearSecrets also runs if the random source fails.
+		if err == nil && len(p) == 0 {
+			err = fmt.Errorf("random source returned an empty password")
+		}
 		if err != nil {
 			a.errorf("%s: %v", a.P.M("生成密码失败", "password generation failed"), err)
 			return false
 		}
-		tx.password = p
 	} else {
 		k, err := sshkey.GenerateEd25519(tx.username + "-" + config.ManagedTag)
 		if err != nil {
@@ -514,6 +524,9 @@ func (tx *inviteTransaction) drainAndFinalizeIdentity() bool {
 		tx.expiresServerLocal = expiry.DisplayServerLocal(tx.revokeDeadline)
 		tx.rec.Expires = tx.expiresDisplay
 	}
+	// This fully bound pending record is the durable promotion intent. Until the
+	// completed row commits, rollback can recognize only the same UID/GID, Home,
+	// private group and exact new fifth-field marker for this generation.
 	if err := a.Registry.Record(tx.rec); err != nil {
 		return tx.failf("%s: %v", a.P.M("登记任务清场后的账号时间失败", "recording the account time after deferred-job cleanup failed"), err)
 	}
@@ -595,27 +608,7 @@ func (tx *inviteTransaction) installCredentialsAndGrants() bool {
 		tx.cleanups = append(tx.cleanups, tx.confirmSSHDRemoved)
 		a.success(a.P.M("已在 sshd 配置中为该账号单独开启公钥认证（全局策略未改动）："+res.Path,
 			"public-key authentication enabled in the sshd config for this account only (the global policy is untouched): "+res.Path))
-		// Two independent things must both hold before the invite may say "verified":
-		//   1. the reload request succeeded (res.Reloaded). `sshd -t` forks a fresh sshd
-		//      to parse the file, which says nothing about the one already serving the
-		//      port, so a reload request we could not complete means unverified.
-		//   2. nothing about this login remained unevaluable (report.Unverifiable): the
-		//      drop-in lifts the blockers we understood, but an address-qualified
-		//      AllowUsers we could not evaluate still stands, and the invitee's source
-		//      address decides it. Lifting the pubkey switch does not make that certain.
-		switch {
-		case !res.Reloaded:
-			tx.login.verified = false
-			tx.login.unverified = "sshd could not be asked to re-read its configuration; reload it yourself"
-			a.warnf("%s", a.P.M("未能通知正在运行的 sshd 重新读取配置。若 sshd 是常驻进程，请手动运行 `sshd -t && systemctl reload ssh`，使配置变更生效（socket 激活的 sshd 无需 reload）。",
-				"could not ask the running sshd to re-read its configuration. If sshd is a long-running process, run `sshd -t && systemctl reload ssh` yourself so the configuration change takes effect (a socket-activated sshd needs no reload)."))
-		case len(tx.login.report.Unverifiable) > 0:
-			tx.login.verified = false
-			tx.login.unverified = tx.login.report.Unverifiable[0]
-		default:
-			tx.login.verified = true
-			tx.login.unverified = ""
-		}
+		a.applySSHDGrant(&tx.login, res)
 	}
 
 	if tx.wantSudo {
@@ -699,6 +692,12 @@ func (tx *inviteTransaction) scheduleActivateAndReport() int {
 		tx.failf("%s: %v", a.P.M("激活前验证账号本地从属身份失败", "validating local subordinate identities before account activation failed"), err)
 		return 1
 	}
+	// chage can take effect even if its caller never gets a result. Persist
+	// only the identity so doctor can find a crash at any point through delivery.
+	if err := a.Registry.BeginDelivery(tx.rec); err != nil {
+		tx.failf("%s: %v", a.P.M("无法记录待交付状态", "recording pending delivery failed"), err)
+		return 1
+	}
 	tx.loginActivationStarted = true
 	if tx.permanent {
 		if err := a.Users.ClearExpiry(tx.username); err != nil {
@@ -720,6 +719,10 @@ func (tx *inviteTransaction) scheduleActivateAndReport() int {
 		sshdDropIn: tx.sshdDropIn, verified: tx.login.verified, unverified: tx.login.unverified,
 	}); err != nil {
 		tx.failf("%s: %v", a.P.M("邀请凭据输出失败", "writing invite credentials failed"), err)
+		return 1
+	}
+	if err := a.Registry.FinishDelivery(tx.rec); err != nil {
+		tx.failf("%s: %v", a.P.M("凭据已输出但无法确认交付记录已清除，切勿使用本次凭据", "credentials were printed but delivery state could not be cleared, do not use this invite"), err)
 		return 1
 	}
 	a.audit("account.create", tx.username, "ok", "", map[string]string{
@@ -790,6 +793,19 @@ func (a *App) rollbackInviteAccount(username string, rec registry.Record, expect
 			return deleteExpected(username, expected, func() error { return nil })
 		}
 		return nil
+	}
+	if rec.Pending && user.MatchesManagedGeneration(pw, rec.Generation) {
+		// A failing usermod may already have changed the marker. Permit only
+		// that single field to differ from our complete pre-promotion snapshot.
+		if loginActivationStarted || !interruptedPromotionMatches(rec, pw) {
+			return fmt.Errorf("unverified promotion during rollback; account and registry record retained")
+		}
+		if pendingMarker {
+			expected.GECOS = pw.GECOS
+		}
+		if err := a.verifyPromotionRollback(rec, pw); err != nil {
+			return fmt.Errorf("verify promotion before rollback: %w", err)
+		}
 	}
 	if !identityMatches(expected, pw) {
 		return fmt.Errorf("account identity changed before rollback; account and registry record retained")

@@ -37,6 +37,16 @@ func TestSystemdBootEvidence(t *testing.T) {
 			}
 		})
 	}
+	t.Run("regular file is not a boot directory", func(t *testing.T) {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "system")
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if booted, err := systemdBooted(marker, filepath.Join(dir, "comm")); booted || err == nil {
+			t.Fatalf("booted=%v err=%v want unknown evidence", booted, err)
+		}
+	})
 	t.Run("unqueryable marker is not absence", func(t *testing.T) {
 		dir := t.TempDir()
 		marker, comm := filepath.Join(dir, "marker"), filepath.Join(dir, "comm")

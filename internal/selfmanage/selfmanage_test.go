@@ -62,6 +62,33 @@ func TestEmbeddedPublicKeyConfigured(t *testing.T) {
 	}
 }
 
+func TestUninstallRetryChecksParentEvenWhenCommandMissing(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, force := range []bool{false, true} {
+		m := Manager{InstallPath: filepath.Join(link, "absent")}
+		if err := m.Uninstall(force); err == nil {
+			t.Fatalf("force=%t: skipped parent check", force)
+		}
+		m.InstallPath = filepath.Join(dir, "absent")
+		if err := m.Uninstall(force); err != nil {
+			t.Fatalf("force=%t: cannot retry deletion: %v", force, err)
+		}
+	}
+}
+
+func TestConfirmedUpgradeChecksDisplayedVersionBeforeProbe(t *testing.T) {
+	m := Manager{InstallPath: filepath.Join(t.TempDir(), "command")}
+	candidate := &UpgradeCandidate{bin: []byte("not executable"), signedVersion: "2.1.0"}
+	result, err := m.ApplyConfirmedUpgrade(candidate, "3.0.0")
+	if result.Replaced || err == nil || !strings.Contains(err.Error(), "changed after confirmation") {
+		t.Fatalf("changed installation was not rejected before probe: result=%+v err=%v", result, err)
+	}
+}
+
 func TestSameInstalledBytesIsBoundedAndRefusesSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "command")

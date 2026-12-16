@@ -402,9 +402,11 @@ def parse_latest(path: Path, *, owner: int) -> tuple[dict[str, str], bytes]:
     ) is None:
         fail("latest.json has an invalid published_at")
     try:
-        dt.datetime.fromisoformat(published_at[:-1] + "+00:00")
+        published = dt.datetime.fromisoformat(published_at[:19] + "+00:00")
     except ValueError as exc:
         fail(f"latest.json has an invalid timestamp: {exc}")
+    if published > dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=24):
+        fail("latest.json published_at is in the future")
     canonical = (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
     if raw != canonical:
         fail("latest.json is not canonical single-line JSON")
@@ -524,11 +526,22 @@ def copy_to_private_temp(source: Path, directory: Path, label: str) -> Path:
             0o600,
         )
     try:
-        with source.open("rb", buffering=0) as source_handle, os.fdopen(
-            descriptor, "wb", buffering=0, closefd=False
-        ) as destination_handle:
-            shutil.copyfileobj(source_handle, destination_handle, 1024 * 1024)
-            os.fsync(destination_handle.fileno())
+        # Raw writes may succeed with a partial byte count. Verify the copy
+        # while it is still private: a versioned name cannot be overwritten.
+        digest = hashlib.sha256()
+        with source.open("rb", buffering=0) as source_handle:
+            size = os.fstat(source_handle.fileno()).st_size
+            while chunk := source_handle.read(1024 * 1024):
+                digest.update(chunk)
+                pending = memoryview(chunk)
+                while pending:
+                    written = os.write(descriptor, pending)
+                    if written <= 0:
+                        fail(f"mirror copy made no progress: {label}")
+                    pending = pending[written:]
+        os.fsync(descriptor)
+        if os.fstat(descriptor).st_size != size or sha256_file(temporary) != digest.hexdigest():
+            fail(f"mirror copy differs from source: {label}")
         os.fchmod(descriptor, 0o644)
         os.fsync(descriptor)
     except BaseException:

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,10 @@ import (
 
 const maxRegistryBytes = int64(16 << 20)
 
+// ErrRegistryLost distinguishes a fresh host from a missing registry whose
+// identity sequence proves prior use. Keep the data file absent until restored.
+var ErrRegistryLost = errors.New("registry data file is missing despite prior use; restore it from trusted backup")
+
 type mutationSnapshot struct {
 	records []Record
 	header  string
@@ -31,16 +36,6 @@ type Store struct {
 	Lock     string
 	Sequence string
 	Now      func() time.Time
-
-	// lostRegistryHighest is the sequence high-water mark Init saw when it found no
-	// registry data file beside a sequence that records prior use. It is
-	// process-local state for doctor, not persisted: the condition is only
-	// observable at the moment Init recreates the file. lostRegistryObserved
-	// carries the finding on its own, because a registry migrated from the
-	// nine-column v2 format seeds the sequence with highest 0 and is still proof
-	// of prior use through its isolation deadline.
-	lostRegistryHighest  int
-	lostRegistryObserved bool
 }
 
 // Default returns a Store using the configured registry paths.
@@ -109,20 +104,12 @@ func (s *Store) Init() error {
 	if registryErr != nil && !registryMissing {
 		return registryErr
 	}
+	var initial []byte
 	if registryMissing {
-		// A sequence that already records allocations proves this is not a fresh
-		// install: the registry data file was lost while its identity history
-		// survived. That is the exact mirror of the state this module treats as
-		// corruption in the other direction (a v5 header with no sequence, which
-		// fails closed and has recover-identity-sequence to repair it), and it is
-		// just as consequential — every managed account loses the row that proves
-		// this tool owns it. Init cannot fail closed here without taking doctor and
-		// uninstall down with it, which would turn a recoverable state into an
-		// unrecoverable one, so it records the fact for doctor to report instead.
-		if seq, seqErr := s.requireIdentitySequence(); seqErr == nil && sequenceRecordsPriorUse(seq) {
-			s.lostRegistryHighest = seq.highest
-			s.lostRegistryObserved = true
+		if err := s.checkMissingRegistry(); err != nil {
+			return err
 		}
+		initial = []byte(Header + "\n")
 		if err := s.ensureIdentitySequence(0, true, time.Time{}); err != nil {
 			return err
 		}
@@ -130,7 +117,7 @@ func (s *Store) Init() error {
 	// Upgrade deployed registries only while holding their lock. New writes use a
 	// v5 header that older binaries reject, preventing them from dropping the
 	// deletion quarantine or monotonic identity marker during a delayed rewrite.
-	if err := ensureFile(s.File, []byte(Header+"\n")); err != nil {
+	if err := ensureFile(s.File, initial); err != nil {
 		return err
 	}
 	recs, header, err := s.readAllWithHeader()
@@ -212,7 +199,7 @@ func openOrCreateLockAt(dir *os.File, name, path string) (*os.File, error) {
 func ensureFile(path string, initial []byte) error {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if initial != nil && os.IsNotExist(err) {
 			return fsutil.WriteRootFile(path, initial, 0o600)
 		}
 		return err
@@ -257,7 +244,7 @@ func (s *Store) withLock(fn func() error) error {
 }
 
 // readAll reads and parses the registry (unlocked; reads see a consistent inode
-// even across a concurrent atomic rewrite). Missing file yields no records.
+// even across a concurrent atomic rewrite). Only an unused store may have no data file.
 func (s *Store) readAll() ([]Record, error) {
 	recs, _, err := s.readAllWithHeader()
 	return recs, err
@@ -267,7 +254,7 @@ func (s *Store) readAllWithHeader() ([]Record, string, error) {
 	f, err := os.OpenFile(s.File, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, "", nil
+			return nil, "", s.checkMissingRegistry()
 		}
 		return nil, "", err
 	}
@@ -508,6 +495,33 @@ func (s *Store) BeginDeletion(user string, uid int, generation string) error {
 			}
 		}
 		return s.commitMutation(snapshot, out)
+	})
+}
+
+// BeginPromotionRollback is the only transition from a pending creation to
+// generation-bound deletion. Callers must have proved that the exact managed
+// marker was installed and the private group still belongs to the reserved
+// identity. Never publish an intermediate active row during recovery.
+func (s *Store) BeginPromotionRollback(expected Record) error {
+	if !expected.Pending || expected.DeletionStarted || !expected.IdentityBound || !expected.SequentialID ||
+		!validate.Generation(expected.Generation) || !validate.AccountID(expected.UID) || expected.AutoUnit != "" {
+		return fmt.Errorf("invalid pending promotion witness")
+	}
+	return s.withLock(func() error {
+		snapshot, err := s.readMutationSnapshot()
+		if err != nil {
+			return err
+		}
+		for i, current := range snapshot.records {
+			if current != expected {
+				continue
+			}
+			out := append([]Record(nil), snapshot.records...)
+			out[i].Pending = false
+			out[i].DeletionStarted = true
+			return s.commitMutation(snapshot, out)
+		}
+		return fmt.Errorf("pending promotion witness changed before rollback")
 	})
 }
 
@@ -773,8 +787,8 @@ func (s *Store) Lookup(user string) (rec Record, found bool, err error) {
 
 // Compact removes ordinary entries whose account no longer exists, deciding
 // under one held lock so a concurrent recreate cannot lose its fresh entry.
-// Deletion recovery rows are retained without calling keep: that row is the
-// authority needed to finish post-userdel cleanup. Callers must not re-enter
+// Deletion recovery and incomplete delivery rows are retained without
+// calling keep. Revoke must finish their cleanup and reconcile the witnesses. Callers must not re-enter
 // Store methods from the callback. Returns the number pruned.
 func (s *Store) Compact(keep func(Record) (bool, error)) (int, error) {
 	absent, err := s.completelyAbsent()
@@ -794,6 +808,14 @@ func (s *Store) Compact(keep func(Record) (bool, error)) (int, error) {
 		out := recs[:0:0]
 		for _, r := range recs {
 			if r.DeletionStarted {
+				out = append(out, r)
+				continue
+			}
+			pending, err := s.DeliveryPending(r)
+			if err != nil {
+				return err
+			}
+			if pending {
 				out = append(out, r)
 				continue
 			}
@@ -819,7 +841,7 @@ func (s *Store) Compact(keep func(Record) (bool, error)) (int, error) {
 }
 
 // completelyAbsent recognizes only a fully absent store. A missing data file
-// paired with an existing lock is a valid empty store; an existing data file
+// paired with an existing lock needs a sequence check; an existing data file
 // without its lock is damaged and must still fail in withLock.
 func (s *Store) completelyAbsent() (bool, error) {
 	for _, path := range []string{s.File, s.Lock, s.sequencePath()} {
@@ -834,36 +856,38 @@ func (s *Store) completelyAbsent() (bool, error) {
 
 // InspectRegistryLoss reports a missing registry whose surviving identity
 // sequence proves prior use, including migrations with a zero high-water mark.
-// It reads only: it never creates the directory, lock, or data file.
-//
-// Once Init has recreated the data file, an empty v5 registry beside a used
-// sequence is indistinguishable from a host whose accounts were legitimately
-// revoked. The loss observed by Init remains authoritative in that process.
+// The absence remains observable across processes and failed Init calls.
 func (s *Store) InspectRegistryLoss() (highest int, lost bool, err error) {
-	if s == nil {
-		return 0, false, fmt.Errorf("nil registry store")
-	}
-	if s.lostRegistryObserved {
-		return s.lostRegistryHighest, true, nil
-	}
 	if err := s.validateLayout(); err != nil {
 		return 0, false, err
 	}
-	if _, statErr := os.Lstat(s.File); statErr == nil {
+	if _, err := os.Lstat(s.File); err == nil {
 		return 0, false, nil
-	} else if !os.IsNotExist(statErr) {
-		return 0, false, statErr
+	} else if !os.IsNotExist(err) {
+		return 0, false, err
 	}
-	seq, seqErr := s.requireIdentitySequence()
-	if seqErr != nil {
-		// No sequence beside a missing registry is a fresh or uninstalled host, not
-		// a loss. Every other sequence fault is CheckIntegrity's to report.
+	return s.missingRegistryEvidence()
+}
+
+func (s *Store) missingRegistryEvidence() (highest int, lost bool, err error) {
+	seq, err := readIdentitySequence(s.sequencePath())
+	if os.IsNotExist(err) {
 		return 0, false, nil
 	}
-	if !sequenceRecordsPriorUse(seq) {
-		return 0, false, nil
+	if err != nil {
+		return 0, false, fmt.Errorf("cannot verify identity sequence for missing registry: %w", err)
 	}
-	return seq.highest, true, nil
+	return seq.highest, sequenceRecordsPriorUse(seq), nil
+}
+
+// Both reads and writes must fail before an empty result can be mistaken for
+// proof that a scheduled generation is stale or a grant is orphaned.
+func (s *Store) checkMissingRegistry() error {
+	highest, lost, err := s.missingRegistryEvidence()
+	if lost {
+		return fmt.Errorf("%w (highest %d)", ErrRegistryLost, highest)
+	}
+	return err
 }
 
 // sequenceRecordsPriorUse reports whether a sequence proves this tool already

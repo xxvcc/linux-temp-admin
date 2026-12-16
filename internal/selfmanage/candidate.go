@@ -55,6 +55,7 @@ func (m *Manager) PrepareUpgrade(binaryURL, sigURL string) (*UpgradeCandidate, e
 // architecture from a single immutable base URL. Transport failures remain
 // identifiable to the caller; once all bytes arrive, any checksum, signature,
 // or version failure is fail-closed and must not select another source.
+// An empty expectedVersion selects the unpinned GitHub Latest fallback.
 func (m *Manager) PrepareReleaseUpgrade(baseURL, asset, expectedVersion string) (*UpgradeCandidate, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseSourceBudget)
 	defer cancel()
@@ -107,7 +108,14 @@ func (m *Manager) prepareReleaseUpgrade(ctx context.Context, baseURL, asset, exp
 	if len(sig) != ed25519.SignatureSize {
 		return nil, fmt.Errorf("official release signature must be exactly %d raw bytes", ed25519.SignatureSize)
 	}
-	return m.prepareVerifiedCandidate(bin, sig, expectedVersion)
+	candidate, err := m.prepareVerifiedCandidate(bin, sig, expectedVersion)
+	if err != nil {
+		return nil, err
+	}
+	if expectedVersion == "" && !stableReleaseVersion(candidate.signedVersion) {
+		return nil, fmt.Errorf("GitHub Latest requires a signed version witness for a final v2 or later release")
+	}
+	return candidate, nil
 }
 
 func (m *Manager) prepareVerifiedCandidate(bin, sig []byte, expectedVersion string) (*UpgradeCandidate, error) {

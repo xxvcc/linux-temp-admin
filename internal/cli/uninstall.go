@@ -161,8 +161,8 @@ type teardownPlan struct {
 	// It is fatal rather than advisory: every way of failing to read a witness
 	// makes accounts VANISH from the inventory, and an inventory that under-reports
 	// is precisely how a teardown removes the binary and strands the accounts it
-	// never saw. An absent registry is NOT this — it reads as zero rows, which on a
-	// host that never made an account is the truth.
+	// never saw. An absent registry reads as zero rows only when the
+	// sequence carries no evidence of prior use.
 	inventoryErr error
 }
 
@@ -475,6 +475,7 @@ func (a *App) uninstallResult(args []string) commandResult {
 	fs.BoolVar(&opts.removeUsers, "remove-users", false, "")
 	fs.BoolVar(&opts.purgeAudit, "purge-audit", false, "")
 	fs.BoolVar(&opts.ignoreForeignMarkers, "ignore-foreign-markers", false, "")
+	uniqueFlags(fs)
 	if !a.parseFlags(fs, args) {
 		return statusResult(1)
 	}
@@ -702,11 +703,14 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 	// --force and still refuse a real non-managed account — that is what the
 	// survivor check below is for.
 	var failedRevokes []string
+	var skipped int
 	for _, acc := range plan.accounts {
 		if plan.ignores(opts, acc) {
 			// Explicitly excused by --ignore-foreign-markers, and authorizeUninstall
 			// already named it. Nothing is deleted for it and nothing is cleaned up:
 			// this shape has no registry row and no artifact of ours to remove.
+			skipped++
+			a.audit("account.delete", acc.name, "skip", "foreign marker explicitly ignored during uninstall", nil)
 			continue
 		}
 		// A passwd marker, v1 row, or name-scoped artifact can make a live account
@@ -875,11 +879,14 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 		a.audit("uninstall", "", "fail", "binary removal failed: "+err.Error(), map[string]string{"removed": fmt.Sprint(removed)})
 		return commandResult{status: 1, applied: removed}
 	}
+	fields := map[string]string{
+		"accounts": fmt.Sprint(len(plan.accounts) - skipped), "skipped": fmt.Sprint(skipped), "purged": "no",
+	}
 	if purgeAudit {
 		// Record the complete outcome before purging; logging after a successful
 		// purge would recreate the directory and turn "purge" into "keep one line".
-		a.audit("uninstall", "", "pending", "core teardown complete; audit purge pending",
-			map[string]string{"accounts": fmt.Sprint(len(plan.accounts)), "purged": "requested"})
+		fields["purged"] = "requested"
+		a.audit("uninstall", "", "pending", "core teardown complete; audit purge pending", fields)
 		if err := a.removeAuditDir(force); err != nil {
 			a.errorf("%s: %v", a.P.M("删除审计日志失败；命令已卸载但清理未完整完成",
 				"removing the audit log failed; the command is uninstalled but cleanup is incomplete"), err)
@@ -891,7 +898,7 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 		a.info(a.P.M("已删除审计日志："+a.AuditLogDir, "removed the audit log: "+a.AuditLogDir))
 		a.Audit = nil
 	} else {
-		a.audit("uninstall", "", "ok", a.InstallPath, map[string]string{"accounts": fmt.Sprint(len(plan.accounts)), "purged": "no"})
+		a.audit("uninstall", "", "ok", a.InstallPath, fields)
 	}
 
 	// The accounts --ignore-foreign-markers deliberately left behind are still

@@ -231,7 +231,8 @@ exec {trusted_signer_fd}<"$LTA_TRUSTED_SIGNER"
 trusted_signer="/proc/$$/fd/${trusted_signer_fd}"
 [[ -f "$trusted_signer" && -x "$trusted_signer" ]] \
   || { echo "trusted signer descriptor is not an executable regular file" >&2; exit 1; }
-read -r trusted_signer_uid trusted_signer_mode < <(local_with_timeout stat -Lc '%u %a' -- "$trusted_signer")
+trusted_signer_metadata="$(local_with_timeout stat -Lc '%u %a' -- "$trusted_signer")"
+read -r trusted_signer_uid trusted_signer_mode <<<"$trusted_signer_metadata"
 [[ "$trusted_signer_uid" == 0 || "$trusted_signer_uid" == "$EUID" ]] \
   || { echo "trusted signer is owned by an unexpected uid" >&2; exit 1; }
 if [[ ! "$trusted_signer_mode" =~ ^[0-7]{3}$ ]] \
@@ -239,12 +240,14 @@ if [[ ! "$trusted_signer_mode" =~ ^[0-7]{3}$ ]] \
   echo "trusted signer has unsafe group/world-write or special mode bits" >&2
   exit 1
 fi
-[[ "$(timeout -k 5 "$LOCAL_COMMAND_TIMEOUT_SECONDS" sha256sum "$trusted_signer" | awk '{print $1}')" == "$LTA_TRUSTED_SIGNER_SHA256" ]] \
+trusted_signer_hash="$(timeout -k 5 "$LOCAL_COMMAND_TIMEOUT_SECONDS" sha256sum "$trusted_signer" | awk '{print $1}')"
+[[ "$trusted_signer_hash" == "$LTA_TRUSTED_SIGNER_SHA256" ]] \
   || { echo "trusted signer hash mismatch" >&2; exit 1; }
 signer_with_timeout() {
   timeout -k 5 "$SIGNER_TIMEOUT_SECONDS" "$trusted_signer" "$@"
 }
-[[ "$(signer_with_timeout version)" == "lta-release-offline-v1" ]] \
+trusted_signer_protocol="$(signer_with_timeout version)"
+[[ "$trusted_signer_protocol" == "lta-release-offline-v1" ]] \
   || { echo "unsupported trusted signer protocol" >&2; exit 1; }
 
 for name in "${prepared_files[@]}" PREPARED_SHA256SUMS; do
@@ -254,9 +257,13 @@ for name in "${prepared_files[@]}" PREPARED_SHA256SUMS; do
   bounded_copy "$PREPARED_DIR/$name" "$snapshot/$name" "$limit"
 done
 
+# Authenticate the manifest itself before interpreting any filenames from it.
+[[ "$LTA_EXPECTED_PREPARED_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ \
+   && "$(local_with_timeout sha256sum "$snapshot/PREPARED_SHA256SUMS" | awk '{print $1}')" == "$LTA_EXPECTED_PREPARED_MANIFEST_SHA256" ]] \
+  || { echo "prepared manifest hash differs from the independently recorded value" >&2; exit 1; }
 [[ "$(awk 'NF {print $2}' "$snapshot/PREPARED_SHA256SUMS")" == $'COMMIT\nTAG\nVERSION\nrelease_pubkey.hex\nlinux-temp-admin-linux-amd64\nlinux-temp-admin-linux-arm64' ]] \
   || { echo "prepared manifest has unexpected entries" >&2; exit 1; }
-( cd "$snapshot" && sha256sum -c --strict PREPARED_SHA256SUMS )
+( cd "$snapshot" && local_with_timeout sha256sum -c --strict PREPARED_SHA256SUMS )
 for arch in amd64 arm64; do
   asset="$snapshot/linux-temp-admin-linux-${arch}"
   [[ -s "$asset" && "$(wc -c < "$asset")" -le "$MAX_BINARY_BYTES" ]] \
@@ -274,9 +281,6 @@ major="${BASH_REMATCH[1]}"
 [[ "$TAG" == "$LTA_EXPECTED_TAG" ]] || { echo "prepared tag differs from the independently recorded tag" >&2; exit 1; }
 [[ "$(<"$snapshot/COMMIT")" == "$LTA_EXPECTED_COMMIT" && "$LTA_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
   || { echo "prepared commit differs from the independently recorded commit" >&2; exit 1; }
-[[ "$LTA_EXPECTED_PREPARED_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ \
-   && "$(sha256sum "$snapshot/PREPARED_SHA256SUMS" | awk '{print $1}')" == "$LTA_EXPECTED_PREPARED_MANIFEST_SHA256" ]] \
-  || { echo "prepared manifest hash differs from the independently recorded value" >&2; exit 1; }
 
 signing_pub="$(signer_with_timeout pubkey "$LTA_SIGN_KEY")"
 [[ "$signing_pub" == "$LTA_EXPECTED_RELEASE_SIGNER_PUBKEY" ]] \

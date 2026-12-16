@@ -29,65 +29,43 @@ func (a *App) parseInviteOptions(args []string) (inviteOptions, bool) {
 	prefix := fs.String("prefix", config.DefaultPrefix, "")
 	userFlag := fs.String("user", "", "")
 	hostFlag := fs.String("host", "", "")
-	portFlag := fs.Int("port", 0, "")
-	hoursFlag := fs.Int("hours", config.DefaultExpireHours, "")
+	port, hours := 0, config.DefaultExpireHours
+	decimalIntFlag(fs, &port, "port")
+	decimalIntFlag(fs, &hours, "hours")
 	confirmSudo := fs.String("confirm-sudo", "", "")
-	var fSudo, fNoSudo, fNopasswd, fAuto, fNoAuto, fYes, fAllowNonTTY, fInstallDeps, fNoInstallDeps bool
-	var fFixSSHD, fNoFixSSHD, fPasswordLogin bool
+	var fSudo, fAuto, fYes, fAllowNonTTY, fInstallDeps, fFixSSHD, fPasswordLogin bool
 	fs.BoolVar(&fSudo, "sudo", false, "")
-	fs.BoolVar(&fNoSudo, "no-sudo", false, "")
-	fs.BoolVar(&fNopasswd, "nopasswd-sudo", false, "") // deprecated alias of --sudo
+	fs.Bool("no-sudo", false, "")
+	fs.BoolVar(&fSudo, "nopasswd-sudo", false, "") // deprecated alias of --sudo
 	fs.BoolVar(&fAuto, "auto-revoke", false, "")
-	fs.BoolVar(&fNoAuto, "no-auto-revoke", false, "")
+	fs.Bool("no-auto-revoke", false, "")
 	fs.BoolVar(&fYes, "yes", false, "")
 	fs.BoolVar(&fYes, "y", false, "")
 	fs.BoolVar(&fAllowNonTTY, "allow-non-tty-private-key-output", false, "")
 	fs.BoolVar(&fInstallDeps, "install-deps", false, "")
-	fs.BoolVar(&fNoInstallDeps, "no-install-deps", false, "")
+	fs.Bool("no-install-deps", false, "")
 	fs.BoolVar(&fFixSSHD, "fix-sshd", false, "")
-	fs.BoolVar(&fNoFixSSHD, "no-fix-sshd", false, "")
+	fs.Bool("no-fix-sshd", false, "")
 	fs.BoolVar(&fPasswordLogin, "password-login", false, "")
+	seen := uniqueFlags(fs)
 	if !a.parseFlags(fs, args) {
 		return inviteOptions{}, false
 	}
-	if (fSudo || fNopasswd) && fNoSudo {
-		a.errorf("%s", a.P.M("--sudo/--nopasswd-sudo 与 --no-sudo 互斥",
-			"--sudo/--nopasswd-sudo and --no-sudo are mutually exclusive"))
+	if seen["confirm-sudo"] && (!fSudo || *userFlag == "" || *confirmSudo != *userFlag) {
+		a.errorf("%s", a.P.M("--confirm-sudo 需要显式指定 --sudo 和同名的 --user",
+			"--confirm-sudo requires --sudo and a matching explicit --user"))
 		return inviteOptions{}, false
-	}
-	if fAuto && fNoAuto {
-		a.errorf("%s", a.P.M("--auto-revoke 与 --no-auto-revoke 互斥",
-			"--auto-revoke and --no-auto-revoke are mutually exclusive"))
-		return inviteOptions{}, false
-	}
-	if fInstallDeps && fNoInstallDeps {
-		a.errorf("%s", a.P.M("--install-deps 与 --no-install-deps 互斥",
-			"--install-deps and --no-install-deps are mutually exclusive"))
-		return inviteOptions{}, false
-	}
-	if fFixSSHD && fNoFixSSHD {
-		a.errorf("%s", a.P.M("--fix-sshd 与 --no-fix-sshd 互斥", "--fix-sshd and --no-fix-sshd are mutually exclusive"))
-		return inviteOptions{}, false
-	}
-	if fNopasswd {
-		fSudo = true
 	}
 	if fPasswordLogin && fFixSSHD {
 		a.errorf("%s", a.P.M("--password-login 与 --fix-sshd 互斥：密码登录的前提正是不改动 sshd",
 			"--password-login and --fix-sshd are mutually exclusive: password login exists precisely to leave sshd alone"))
 		return inviteOptions{}, false
 	}
-	portSet, hoursSet := false, false
-	fs.Visit(func(fl *flag.Flag) {
-		switch fl.Name {
-		case "port":
-			portSet = true
-		case "hours":
-			hoursSet = true
-		}
-	})
 
-	hours := *hoursFlag
+	if (seen["host"] && *hostFlag == "") || (seen["user"] && *userFlag == "") {
+		a.errorf("%s", a.P.M("显式指定的 --host 或 --user 不能为空", "an explicit --host or --user cannot be empty"))
+		return inviteOptions{}, false
+	}
 	if !validate.Hours(hours) {
 		a.errorf("%s", a.P.M(fmt.Sprintf("--hours 必须在 1..%d 之间", config.MaxExpireHours),
 			fmt.Sprintf("--hours must be between 1 and %d", config.MaxExpireHours)))
@@ -99,10 +77,10 @@ func (a *App) parseInviteOptions(args []string) (inviteOptions, bool) {
 	}
 	return inviteOptions{
 		prefix: *prefix, username: *userFlag, host: *hostFlag,
-		port: *portFlag, hours: hours, portSet: portSet, hoursSet: hoursSet,
-		sudo: triState(fSudo, fNoSudo), autoRevoke: triState(fAuto, fNoAuto), fixSSHD: triState(fFixSSHD, fNoFixSSHD),
+		port: port, hours: hours, portSet: seen["port"], hoursSet: seen["hours"],
+		sudo: triState(seen["sudo"], fSudo), autoRevoke: triState(seen["auto-revoke"], fAuto), fixSSHD: triState(seen["fix-sshd"], fFixSSHD),
 		confirmSudo: *confirmSudo, yes: fYes, allowNonTTY: fAllowNonTTY,
-		installDeps: fInstallDeps, noInstallDeps: fNoInstallDeps, passwordLogin: fPasswordLogin,
+		installDeps: fInstallDeps, noInstallDeps: seen["install-deps"] && !fInstallDeps, passwordLogin: fPasswordLogin,
 	}, true
 }
 
@@ -187,23 +165,24 @@ func (a *App) checkInvitePreconditions(opts inviteOptions, username string, gene
 		a.errorf("%s", a.P.M(fmt.Sprintf("SSH 端口不合法：%d", opts.port), fmt.Sprintf("invalid SSH port: %d", opts.port)))
 		return false
 	}
-	if opts.yes && opts.host == "" {
-		a.errorf("%s", a.P.M("--yes 模式请显式传入 --host", "--yes mode requires an explicit --host"))
+	unattended := opts.yes || !a.StdinIsTTY()
+	if unattended && opts.host == "" {
+		a.errorf("%s", a.P.M("--yes 或非终端输入请显式传入 --host", "--yes or non-terminal input requires an explicit --host"))
 		return false
 	}
-	if opts.sudo == "yes" && opts.yes && generatedUsername {
+	if opts.sudo == "yes" && unattended && generatedUsername {
 		// The confirmation names the account being granted root. With a generated
 		// name there is nothing to name yet: the old message interpolated this
 		// run's throwaway name, and the next run generated a different one, so an
 		// automated caller could never satisfy it.
 		a.errorf("%s", a.P.M(
-			"通过 --sudo --yes 授权必须显式指定 --user <名称> 并传入同名的 --confirm-sudo <名称>：随机生成的用户名无法事先确认",
-			"granting sudo via --sudo --yes requires an explicit --user NAME together with a matching --confirm-sudo NAME; a generated username cannot be confirmed in advance"))
+			"--yes 或非终端输入授予 sudo 时必须显式指定 --user <名称> 和同名的 --confirm-sudo <名称>",
+			"granting sudo with --yes or non-terminal input requires an explicit --user NAME together with a matching --confirm-sudo NAME"))
 		return false
 	}
-	if opts.sudo == "yes" && opts.yes && opts.confirmSudo != username {
-		a.errorf("%s", a.P.M("通过 --sudo --yes 授权需同时传入 --confirm-sudo "+username,
-			"granting sudo via --sudo --yes also requires --confirm-sudo "+username))
+	if opts.sudo == "yes" && unattended && opts.confirmSudo != username {
+		a.errorf("%s", a.P.M("--yes 或非终端输入授予 sudo 时还需传入 --confirm-sudo "+username,
+			"granting sudo with --yes or non-terminal input also requires --confirm-sudo "+username))
 		return false
 	}
 	if err := user.CheckPidfd(); err != nil {

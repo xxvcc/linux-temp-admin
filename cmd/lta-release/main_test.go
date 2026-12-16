@@ -355,3 +355,21 @@ func TestVerifyCommandAcceptsOnlyAGenuineSignature(t *testing.T) {
 		}
 	})
 }
+
+func TestReadPrivateKeyRejectsInconsistentParts(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "private.hex")
+	for _, offset := range []int{0, ed25519.SeedSize} {
+		broken := append(ed25519.PrivateKey(nil), key...)
+		broken[offset] ^= 1
+		if err := os.WriteFile(path, []byte(hex.EncodeToString(broken)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readPrivateKey(path); err == nil || !strings.Contains(err.Error(), "inconsistent") {
+			t.Errorf("corrupt byte %d: expected inconsistent key error, got %v", offset, err)
+		}
+	}
+}

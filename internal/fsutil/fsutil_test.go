@@ -161,10 +161,25 @@ func TestRemoveFileAbsentTargetReportsParentSyncFailure(t *testing.T) {
 	syncDirectory = func(*os.File) error { return wantErr }
 	t.Cleanup(func() { syncDirectory = old })
 
-	err := RemoveFile(filepath.Join(dir, "absent"))
-	var durability *DurabilityError
-	if !errors.As(err, &durability) || !errors.Is(err, wantErr) || durability.Operation != "unlink" {
-		t.Fatalf("RemoveFile absent-target error = %v, want unlink DurabilityError", err)
+	for _, retry := range []func(string) error{RemoveFile, SyncParentIfAbsent} {
+		err := retry(filepath.Join(dir, "absent"))
+		var durability *DurabilityError
+		if !errors.As(err, &durability) || !errors.Is(err, wantErr) || durability.Operation != "unlink" {
+			t.Fatalf("absent-target error = %v, want unlink DurabilityError", err)
+		}
+	}
+}
+
+func TestSyncParentIfAbsentPreservesReappearedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "command")
+	if err := os.WriteFile(path, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncParentIfAbsent(path); err == nil {
+		t.Fatal("accepted a reappeared command")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "replacement" {
+		t.Fatalf("reappeared command changed: %q %v", got, err)
 	}
 }
 
@@ -199,6 +214,31 @@ func TestRemoveFileSyncsParentWhenTargetDisappearsBeforeUnlink(t *testing.T) {
 	}
 	if syncs != 1 {
 		t.Fatalf("parent directory sync calls = %d, want 1 after unlink race", syncs)
+	}
+}
+
+func TestRemoveRechecksAbsenceAfterDirectorySync(t *testing.T) {
+	for _, existing := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "managed")
+		remove := SyncParentIfAbsent
+		if existing {
+			if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			remove = RemoveFile
+		}
+		old := syncDirectory
+		syncDirectory = func(*os.File) error {
+			return os.WriteFile(path, []byte("new"), 0600)
+		}
+		err := remove(path)
+		syncDirectory = old
+		if err == nil {
+			t.Errorf("existing=%v: removal reported success after file reappeared", existing)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != "new" {
+			t.Fatalf("replacement not preserved: %q, %v", got, err)
+		}
 	}
 }
 

@@ -686,6 +686,63 @@ class ReceiverPolicyTests(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.temporary)
 
+    def test_short_writes_are_completed_before_publish(self) -> None:
+        source = make_version(self.temporary / "staging")
+        (source / "linux-temp-admin-linux-amd64").write_bytes(b"i" * (1024 * 1024 + 3))
+        (source / "SHA256SUMS").write_bytes(mirror_receiver.canonical_checksum_bytes(source))
+        destination = self.project / source.name
+        write = os.write
+
+        def short_write(fd, data):
+            return write(fd, data[:max(1, len(data) // 2)])
+
+        with mock.patch.object(mirror_receiver.os, "write", short_write):
+            mirror_receiver.publish_version(source, destination, owner=self.owner)
+        for name in mirror_receiver.EXPECTED_VERSION_FILES:
+            self.assertEqual((destination / name).read_bytes(), (source / name).read_bytes())
+
+    def test_failed_copy_preserves_immutable_and_stable_destinations(self) -> None:
+        first = make_version(self.temporary / "initial")
+        mirror_receiver.publish_version(first, self.project / first.name, owner=self.owner)
+        mirror_receiver.publish_stable(
+            first / "install.sh", "install.sh", project_root=self.project, owner=self.owner
+        )
+        second = make_version(self.temporary / "staging", "v2.9.0", installer=b"new installer")
+        destination = self.project / second.name
+        write = os.write
+
+        def corrupt_write(fd, data):
+            return write(fd, bytes(len(data)))
+
+        def failed_write(fd, data):
+            raise OSError("simulated disk error")
+
+        def check_failure(publish):
+            for fake in (lambda fd, data: 0, corrupt_write, failed_write):
+                with self.subTest(writer=fake.__name__), mock.patch.object(
+                    mirror_receiver.os, "write", fake
+                ), self.assertRaises((mirror_receiver.ReceiverError, OSError)):
+                    publish()
+                self.assertEqual(
+                    (self.project / "install.sh").read_bytes(), (first / "install.sh").read_bytes()
+                )
+                self.assertEqual(list(self.project.rglob(".mirror-*")), [])
+
+        def publish_version():
+            mirror_receiver.publish_version(second, destination, owner=self.owner)
+
+        def publish_stable():
+            mirror_receiver.publish_stable(
+                second / "install.sh", "install.sh", project_root=self.project, owner=self.owner
+            )
+
+        check_failure(publish_version)
+        self.assertEqual(list(destination.iterdir()), [])
+        publish_version()
+        check_failure(publish_stable)
+        publish_stable()
+        self.assertEqual((self.project / "install.sh").read_bytes(), b"new installer")
+
     def test_version_is_create_only_idempotent_and_repairable(self) -> None:
         first = make_version(self.temporary / "first")
         destination = self.project / "v2.8.0"
@@ -913,12 +970,13 @@ class ReceiverPolicyTests(unittest.TestCase):
             try:
                 mirror_receiver.secrets.token_hex = lambda size: "3" * (size * 2)
 
-                def stop_during_copy(source, target, length=0) -> None:
-                    target.write(b"partial")
-                    target.flush()
+                write = os.write
+
+                def stop_during_copy(descriptor, data):
+                    write(descriptor, b"partial")
                     os._exit(93)
 
-                mirror_receiver.shutil.copyfileobj = stop_during_copy
+                mirror_receiver.os.write = stop_during_copy
                 os.umask(0o777)
                 mirror_receiver.copy_to_private_temp(
                     staged / "SHA256SUMS", destination, "SHA256SUMS"

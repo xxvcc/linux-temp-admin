@@ -5,7 +5,6 @@ package cli
 import (
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -224,19 +223,16 @@ func TestInventoryUnionsEveryWitness(t *testing.T) {
 // and let uninstall strand it. But the user-writable marker can never authorize
 // deletion without a completed generation-bound registry identity.
 func TestInventoryTreatsTheGECOSMarkerAsBlockOnly(t *testing.T) {
-	const (
-		name       = "ltagecos1"
-		generation = "0123456789abcdef0123456789abcdef"
-	)
+	name := integrationtest.Name("ltagecos1")
+	const generation = "0123456789abcdef0123456789abcdef"
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
 
 	// A live account carrying the current managed marker and nothing else: exactly
 	// the footprint of --no-sudo --no-auto-revoke after its registry row is lost.
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGenerationGECOSPrefix+generation, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGenerationGECOSPrefix+generation, name); err != nil {
+		t.Fatal(err)
 	}
 	if !mustUserManaged(t, name) {
 		t.Fatalf("%s should carry the managed marker; the fixture is wrong", name)
@@ -492,7 +488,7 @@ func TestUninstallRefusesIfInventoryChangesAfterConfirmation(t *testing.T) {
 // account this tool made, so revoke declines it. That is a genuine refusal
 // through the real gate, not a stub.
 func TestUninstallKeepsTheBinaryWhenAnAccountSurvives(t *testing.T) {
-	const name = "ltasurvive1"
+	name := integrationtest.Name("ltasurvive1")
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
 	newRealAccount(t, a, name)
@@ -530,7 +526,7 @@ func TestUninstallKeepsTheBinaryWhenAnAccountSurvives(t *testing.T) {
 // in and finish. This is an interlock for the honest operator, not a security
 // boundary — `sudo su -` drops SUDO_USER and walks past it — and the code says so.
 func TestUninstallRefusesFromTheAccountItWouldDelete(t *testing.T) {
-	const name = "ltaself1"
+	name := integrationtest.Name("ltaself1")
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
 	newRealAccount(t, a, name)
@@ -559,12 +555,11 @@ func TestUninstallRefusesFromTheAccountItWouldDelete(t *testing.T) {
 // case: the name may have been reused, so only a completed v2 UID record can
 // authorize deleting that account (see TestUninstallDoesNotDeleteLiveAccountNamedOnlyByArtifact).
 func TestUninstallRemovesAWitnessOnlyArtifact(t *testing.T) {
-	const name = "ltawitness1"
+	name := integrationtest.Name("ltawitness1")
 	a, _, _ := uninstallApp(t, "")
 	a.Users = user.New()
 
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	integrationtest.RequireUserAbsent(t, name)
 	// No registry row or account. Only the durable privilege artifact remains.
 	mustWrite(t, a.Sudoers.FilePath(name), name+" ALL=(ALL) NOPASSWD:ALL\n")
 
@@ -662,7 +657,7 @@ func TestV1RegistryRefusesSymlinkAndOversizedInput(t *testing.T) {
 // the grant path, which os.Remove cannot unlink even as root) must block the
 // binary removal, because it re-arms root the instant its username is reused.
 func TestUninstallBlocksOnAnUnremovableGrant(t *testing.T) {
-	const name = "ltawedge1"
+	name := integrationtest.Name("ltawedge1")
 	a, _, _ := uninstallApp(t, "")
 	a.Users = user.New()
 	newRealAccount(t, a, name) // registers it with the real UID, so revoke deletes it cleanly
@@ -692,7 +687,7 @@ func TestUninstallBlocksOnAnUnremovableGrant(t *testing.T) {
 // re-inventory must catch it, or the binary would come off over a live account
 // whose auto-revoke task points at it.
 func TestUninstallReInventoriesBeforeRemovingTheBinary(t *testing.T) {
-	const name = "ltatoctou1"
+	name := integrationtest.Name("ltatoctou1")
 	a, _, _ := uninstallApp(t, "")
 	a.Users = user.New()
 	newRealAccount(t, a, name)
@@ -715,7 +710,7 @@ func TestUninstallReInventoriesBeforeRemovingTheBinary(t *testing.T) {
 // then fail at the very last step with nothing left to do but --force, which is
 // the footgun the redesign removes. The blocker must refuse BEFORE any teardown.
 func TestUninstallRefusesEarlyOnAnUnremovableBinary(t *testing.T) {
-	const name = "ltablocker1"
+	name := integrationtest.Name("ltablocker1")
 	a, _, _ := uninstallApp(t, "")
 	a.Users = user.New()
 	newRealAccount(t, a, name)
@@ -821,15 +816,14 @@ func TestCompactRetainsRegistryWhenOrphanScanFails(t *testing.T) {
 // The predicate is now "a live account WE manage", so a name taken over by an
 // account that is not ours makes the grant an orphan again.
 func TestCompactSweepsAGrantWhoseNameARealAccountReused(t *testing.T) {
-	const name = "xxvcc-reuse09"
+	name := integrationtest.Name("xxvcc-reuse09")
 	a, _, _ := uninstallApp(t, "")
 	a.Users = user.New()
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	fixture := integrationtest.RequireUserAbsent(t, name)
 	// A real replacement can set its own GECOS full-name field. Without a current
 	// registry identity, even an exact managed marker must not hide the stale grant.
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	grant := a.Sudoers.FilePath(name)
 	mustWrite(t, grant, name+" ALL=(ALL) NOPASSWD:ALL\n")
@@ -845,13 +839,12 @@ func TestCompactSweepsAGrantWhoseNameARealAccountReused(t *testing.T) {
 }
 
 func TestCompactPreservesArtifactsForLiveLegacyIdentity(t *testing.T) {
-	const name = "ltalegacycompact1"
+	name := integrationtest.Name("ltalegacycompact1")
 	a, out, errb := uninstallApp(t, "")
 	a.Users = user.New()
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	pw, ok := mustUserLookup(t, name)
 	if !ok {
@@ -896,10 +889,10 @@ func TestCompactSweepsUnverifiedLegacyGrantsWithoutDeletingAccounts(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, _ := uninstallApp(t, "")
 			a.Users = user.New()
-			integrationtest.RequireUserAbsent(t, tc.name, true)
-			t.Cleanup(func() { integrationtest.CleanupUser(t, tc.name, true) })
-			if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, tc.name).CombinedOutput(); err != nil {
-				t.Fatalf("useradd: %v: %s", err, out)
+			tc.name = integrationtest.Name(tc.name)
+			fixture := integrationtest.RequireUserAbsent(t, tc.name)
+			if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, tc.name); err != nil {
+				t.Fatal(err)
 			}
 			pw, ok := mustUserLookup(t, tc.name)
 			if !ok {
@@ -947,8 +940,8 @@ func TestCompactSweepsUnverifiedLegacyGrantsWithoutDeletingAccounts(t *testing.T
 // removed out of band will never be deleted. chage is only a later day-granular
 // lockout backstop, so doctor must surface the missing exact-time task.
 func TestDoctorReportsAutoDeleteAccountsWithNoTaskLeft(t *testing.T) {
-	const systemdName = "ltanotask1"
-	const atName = "ltanotask2"
+	systemdName := integrationtest.Name("ltanotask1")
+	atName := integrationtest.Name("ltanotask2")
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
 	for name, unit := range map[string]string{systemdName: "", atName: "at:42"} {
@@ -1040,11 +1033,9 @@ func TestDoctorShowsVersions(t *testing.T) {
 }
 
 func TestDoctorReportsUntrustedRegistryIdentities(t *testing.T) {
-	const (
-		pendingName = "ltadocpending"
-		markerName  = "ltadocmarker"
-		legacyName  = "ltadoclegacy"
-	)
+	pendingName := integrationtest.Name("ltadocpending")
+	markerName := integrationtest.Name("ltadocmarker")
+	legacyName := integrationtest.Name("ltadoclegacy")
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
 
@@ -1058,9 +1049,9 @@ func TestDoctorReportsUntrustedRegistryIdentities(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	newRealAccount(t, a, markerName)
-	if out, err := exec.Command("usermod", "-c", "Real Person", markerName).CombinedOutput(); err != nil {
-		t.Fatalf("usermod: %v: %s", err, out)
+	fixture := newRealAccount(t, a, markerName)
+	if err := fixture.Observe(a.Users.Runner).Run("usermod", "-c", "Real Person", markerName); err != nil {
+		t.Fatal(err)
 	}
 
 	newRealAccount(t, a, legacyName)
@@ -1113,13 +1104,12 @@ func TestUninstallCompletesWithAStaleV1RegistryRow(t *testing.T) {
 }
 
 func TestUninstallDoesNotDeleteLiveAccountNamedOnlyByStaleV1Row(t *testing.T) {
-	const name = "ltav1reuse1"
+	name := integrationtest.Name("ltav1reuse1")
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(a.StateDir, filepath.Base(config.V1RegistryFile)),
 		name+"\t2020-01-01\tstale\n")
@@ -1139,16 +1129,13 @@ func TestUninstallDoesNotDeleteLiveAccountNamedOnlyByStaleV1Row(t *testing.T) {
 }
 
 func TestUninstallDoesNotBulkDeleteLegacyV2Identity(t *testing.T) {
-	const (
-		name       = "ltalegacyuninst1"
-		generation = "cccccccccccccccccccccccccccccccc"
-	)
+	name := integrationtest.Name("ltalegacyuninst1")
+	const generation = "cccccccccccccccccccccccccccccccc"
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	pw, ok := mustUserLookup(t, name)
 	if !ok {
@@ -1175,13 +1162,12 @@ func TestUninstallDoesNotBulkDeleteLegacyV2Identity(t *testing.T) {
 }
 
 func TestUninstallDoesNotDeleteLiveAccountNamedOnlyByArtifact(t *testing.T) {
-	const name = "ltaartifact1"
+	name := integrationtest.Name("ltaartifact1")
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	mustWrite(t, a.Sudoers.FilePath(name), name+" ALL=(ALL) NOPASSWD:ALL\n")
 
@@ -1200,13 +1186,12 @@ func TestUninstallDoesNotDeleteLiveAccountNamedOnlyByArtifact(t *testing.T) {
 }
 
 func TestRevokeDoesNotDeleteLiveAccountNamedByPendingIntent(t *testing.T) {
-	const name = "ltapending1"
+	name := integrationtest.Name("ltapending1")
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	if err := a.Registry.Record(registry.Record{User: name, Port: 22, Pending: true}); err != nil {
 		t.Fatal(err)
@@ -1238,10 +1223,10 @@ func TestUninstallRequiresCompletedMatchingV2IdentityForLiveAccounts(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, errb := uninstallApp(t, "")
 			a.Users = user.New()
-			integrationtest.RequireUserAbsent(t, tc.name, true)
-			t.Cleanup(func() { integrationtest.CleanupUser(t, tc.name, true) })
-			if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, tc.name).CombinedOutput(); err != nil {
-				t.Fatalf("useradd: %v: %s", err, out)
+			tc.name = integrationtest.Name(tc.name)
+			fixture := integrationtest.RequireUserAbsent(t, tc.name)
+			if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, tc.name); err != nil {
+				t.Fatal(err)
 			}
 			pw, exists := mustUserLookup(t, tc.name)
 			if !exists {

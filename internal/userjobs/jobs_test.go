@@ -120,7 +120,7 @@ func TestClearRemovesCrontabAndOnlyMatchingUIDAtJobs(t *testing.T) {
 				if cronPresent {
 					return []byte("* * * * * /bin/true\n"), nil
 				}
-				return []byte("no crontab for " + name + "\n"), errors.New("exit 1")
+				return []byte("no crontab for " + name + "\n"), exec.Command("/bin/sh", "-c", "exit 1").Run()
 			default:
 				return nil, fmt.Errorf("unexpected crontab action %q", args[2])
 			}
@@ -191,6 +191,18 @@ func TestClearAtJobsUsesBoundedOwnerProbeForOversizedBodies(t *testing.T) {
 	}
 	if !reflect.DeepEqual(jobs, map[string]int{"8": 2002}) {
 		t.Fatalf("jobs after cleanup = %v, want only unrelated job 8", jobs)
+	}
+}
+
+func TestCrontabAbsentRejectsFailedInventoryWithPartialDiagnostic(t *testing.T) {
+	isolateJobHelpers(t)
+	for _, cause := range []error{context.DeadlineExceeded, executil.ErrOutputLimit, exec.ErrWaitDelay} {
+		combinedOutput = func(string, []string, executil.Options) ([]byte, error) {
+			return []byte("no crontab for xxvcc-a1\n"), cause
+		}
+		if absent, err := crontabAbsent("xxvcc-a1"); absent || !errors.Is(err, cause) {
+			t.Errorf("failed inventory %v reported absence=%v, err=%v", cause, absent, err)
+		}
 	}
 }
 
@@ -725,5 +737,31 @@ func TestClearTreatsBatchOnlyAsAnUnsafePartialAtInstallation(t *testing.T) {
 	}
 	if err := Clear("xxvcc-a1", 1001); err == nil || !strings.Contains(err.Error(), "partial at installation") {
 		t.Fatalf("Clear with batch-only backend error = %v, want partial-installation refusal", err)
+	}
+}
+
+func TestCronSpoolSubdirectoryDoesNotHidePersonalArtifacts(t *testing.T) {
+	isolateJobHelpers(t)
+	parent := cronSpoolDirectories[0]
+	for _, name := range []string{"crontabs", "tabs", "atjobs"} {
+		child := filepath.Join(parent, name)
+		if err := os.Mkdir(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if name == "atjobs" {
+			atSpoolDirectories = append(atSpoolDirectories, child)
+		} else {
+			cronSpoolDirectories = append(cronSpoolDirectories, child)
+		}
+		if artifacts, err := namedSpoolArtifacts(cronSpoolDirectories, name); err != nil || len(artifacts) != 0 {
+			t.Fatalf("structural %s: artifacts=%v err=%v", name, artifacts, err)
+		}
+		entry := filepath.Join(cronSpoolDirectories[1], name)
+		if err := os.WriteFile(entry, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if artifacts, err := namedSpoolArtifacts(cronSpoolDirectories, name); err != nil || !reflect.DeepEqual(artifacts, []string{entry}) {
+			t.Fatalf("actual personal artifact %s: artifacts=%v err=%v", name, artifacts, err)
+		}
 	}
 }

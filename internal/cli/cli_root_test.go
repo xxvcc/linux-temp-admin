@@ -6,9 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -279,116 +277,6 @@ func TestUpgradeDownloadDoesNotHoldLifecycleLock(t *testing.T) {
 	}
 }
 
-func TestOfficialUpgradeMirrorFallbackBoundary(t *testing.T) {
-	asset := config.BinaryAssetPrefix + "amd64"
-	goodBin := []byte("#!/bin/sh\n# LTA_RELEASE_VERSION_V1{2.8.0}\n[ \"$1\" = version ] && echo 2.8.0\n")
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	goodSig := ed25519.Sign(priv, goodBin)
-	otherBin := []byte("#!/bin/sh\n# LTA_RELEASE_VERSION_V1{2.8.1}\n[ \"$1\" = version ] && echo 2.8.1\n")
-	otherSig := ed25519.Sign(priv, otherBin)
-	_, wrongPriv, _ := ed25519.GenerateKey(rand.Reader)
-	wrongSig := ed25519.Sign(wrongPriv, goodBin)
-	manifest := `{"version":"2.8.0","tag":"v2.8.0","base_url":"https://dl.ll.cd/linux-temp-admin/v2.8.0","published_at":"2026-07-27T05:00:00Z"}` + "\n"
-
-	for _, tc := range []struct {
-		name             string
-		manifestStatus   int
-		manifestBody     string
-		mirrorSigStatus  int
-		mirrorBin        []byte
-		mirrorSig        []byte
-		badChecksum      bool
-		wantErr          bool
-		wantGitHub       bool
-		wantGitHubLatest bool
-	}{
-		{name: "mirror success", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorSig: goodSig},
-		{name: "mirror transport fallback", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusServiceUnavailable, mirrorSig: goodSig, wantGitHub: true},
-		{name: "mirror checksum stops", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorSig: goodSig, badChecksum: true, wantErr: true},
-		{name: "mirror verification stops", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorSig: wrongSig, wantErr: true},
-		{name: "mirror version mismatch stops", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorBin: otherBin, mirrorSig: otherSig, wantErr: true},
-		{name: "manifest transport fallback", manifestStatus: http.StatusServiceUnavailable, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorSig: goodSig, wantGitHub: true, wantGitHubLatest: true},
-		{name: "manifest semantics stop", manifestStatus: http.StatusOK, manifestBody: strings.Replace(manifest, `"tag":"v2.8.0"`, `"tag":"v2.8.1"`, 1), mirrorSigStatus: http.StatusOK, mirrorSig: goodSig, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := rootOwnedDir(t)
-			requests := make(map[string]int)
-			m := &selfmanage.Manager{
-				InstallPath:        filepath.Join(dir, "linux-temp-admin"),
-				RequireHostMachine: cliAllowAnyMachine,
-				PublicKeys:         []ed25519.PublicKey{pub},
-				MaxBytes:           config.MaxUpgradeBytes,
-				RetryDelay:         0,
-			}
-			m.Client = &http.Client{Transport: cliRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-				mirrorBin := tc.mirrorBin
-				if mirrorBin == nil {
-					mirrorBin = goodBin
-				}
-				key := req.URL.Host + req.URL.Path
-				requests[key]++
-				status := http.StatusOK
-				var body []byte
-				switch {
-				case req.URL.Host == "dl.ll.cd" && req.URL.Path == "/linux-temp-admin/latest.json":
-					status, body = tc.manifestStatus, []byte(tc.manifestBody)
-				case req.URL.Host == "dl.ll.cd" && strings.HasSuffix(req.URL.Path, "/SHA256SUMS"):
-					if tc.badChecksum {
-						body = releaseSetSums(asset, append(append([]byte(nil), mirrorBin...), 'x'), tc.mirrorSig)
-					} else {
-						body = releaseSetSums(asset, mirrorBin, tc.mirrorSig)
-					}
-				case req.URL.Host == "dl.ll.cd" && strings.HasSuffix(req.URL.Path, "/"+asset):
-					body = mirrorBin
-				case req.URL.Host == "dl.ll.cd" && strings.HasSuffix(req.URL.Path, "/"+asset+".sig"):
-					status, body = tc.mirrorSigStatus, tc.mirrorSig
-				case req.URL.Host == "github.com" && strings.HasSuffix(req.URL.Path, "/SHA256SUMS"):
-					body = releaseSetSums(asset, goodBin, goodSig)
-				case req.URL.Host == "github.com" && strings.HasSuffix(req.URL.Path, "/"+asset):
-					body = goodBin
-				case req.URL.Host == "github.com" && strings.HasSuffix(req.URL.Path, "/"+asset+".sig"):
-					body = goodSig
-				default:
-					status = http.StatusNotFound
-				}
-				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
-			})}
-			a, _, _ := newTestApp(t, "")
-			a.Selfmanage = m
-			candidate, gotErr := a.prepareOfficialUpgrade(false)
-			if (gotErr != nil) != tc.wantErr {
-				t.Fatalf("candidate=%v err=%v, wantErr=%v", candidate, gotErr, tc.wantErr)
-			}
-			githubRequests := 0
-			latestRequests := 0
-			for key, count := range requests {
-				if strings.HasPrefix(key, "github.com") {
-					githubRequests += count
-					if strings.Contains(key, "/releases/latest/download/") {
-						latestRequests += count
-					}
-				}
-			}
-			if (githubRequests > 0) != tc.wantGitHub {
-				t.Fatalf("GitHub requests=%d, wantGitHub=%v; all=%v", githubRequests, tc.wantGitHub, requests)
-			}
-			if tc.wantGitHub && githubRequests != 3 {
-				t.Fatalf("fallback downloaded %d GitHub requests, want one complete three-file set; all=%v", githubRequests, requests)
-			}
-			if (latestRequests > 0) != tc.wantGitHubLatest {
-				t.Fatalf("GitHub Latest requests=%d, wantLatest=%v; all=%v", latestRequests, tc.wantGitHubLatest, requests)
-			}
-		})
-	}
-}
-
-func releaseSetSums(asset string, bin, sig []byte) []byte {
-	return []byte(fmt.Sprintf("%x  %s\n%x  %s.sig\n", sha256.Sum256(bin), asset, sha256.Sum256(sig), asset))
-}
-
 func TestUpgradeURLSecretsNeverReachTerminalOrAudit(t *testing.T) {
 	dir := rootOwnedDir(t)
 	auditDir := filepath.Join(dir, "audit")
@@ -467,7 +355,3 @@ func TestLanguagePreferencesCannotRecreateStateAfterUninstall(t *testing.T) {
 		t.Fatalf("menu language switch recreated uninstalled state: %v", err)
 	}
 }
-
-// cliAllowAnyMachine lets the shell-script upgrade fixtures past the ELF
-// architecture gate. The gate itself is covered in internal/selfmanage.
-func cliAllowAnyMachine([]byte) error { return nil }

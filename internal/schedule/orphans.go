@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -197,16 +198,21 @@ func managedUnitUser(name string, prefixes []string) (string, bool, error) {
 	return "", false, nil
 }
 
-// Orphans returns the accounts whose auto-revoke unit is still on disk although
-// the account itself is gone. exists reports whether an account is still present.
+// Orphans returns scheduled accounts that no longer need their task. Callers
+// pruning the registry also supply names with recorded, possibly invisible tasks.
 //
 // It mirrors sudoers.Orphans and sshdconf.Orphans, which had no counterpart here:
 // of the three things an invite leaves on a host, the unit was the one no sweep
 // could find.
-func (s *Scheduler) Orphans(exists func(string) (bool, error)) ([]string, error) {
+func (s *Scheduler) Orphans(exists func(string) (bool, error), recorded ...string) ([]string, error) {
 	users, err := s.ScheduledUsers()
 	if err != nil {
 		return nil, err
+	}
+	if len(recorded) > 0 {
+		users = append(users, recorded...)
+		slices.Sort(users)
+		users = slices.Compact(users)
 	}
 	var orphans []string
 	for _, u := range users {

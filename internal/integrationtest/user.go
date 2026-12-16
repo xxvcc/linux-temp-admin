@@ -5,12 +5,15 @@
 package integrationtest
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -22,9 +25,9 @@ var (
 	runUserdel = func(args ...string) ([]byte, error) {
 		return exec.Command("userdel", args...).CombinedOutput()
 	}
-	runGroupdel = func(args ...string) ([]byte, error) {
-		return exec.Command("groupdel", args...).CombinedOutput()
-	}
+	passwdDatabasePath        = "/etc/passwd"
+	homeRoot                  = "/home"
+	statFixturePath           = os.Lstat
 	lookupSystemUser          = user.Lookup
 	lookupSystemGroup         = user.LookupGroup // retained as a narrow test adapter
 	inspectLocalGroupDatabase = inspectLocalGroupDatabaseFiles
@@ -40,73 +43,230 @@ type localGroupArtifacts struct {
 	gshadowPresent bool
 }
 
-// CleanupUser is the reporting post-test cleanup for a disposable account and
-// its same-name private group. Missing entries are expected; unresolved removal
-// failures fail the test without aborting its remaining cleanup stack.
-func CleanupUser(t interface {
-	Helper()
-	Errorf(string, ...any)
-}, name string, force bool) {
-	t.Helper()
-	if err := removeUser(name, force); err != nil {
-		t.Errorf("%v", err)
-	}
+// Name preserves a short test hint while giving each fixture an independent
+// 64-bit suffix. A collision is a hard error at preflight, never a cleanup.
+func Name(hint string) string {
+	var suffix [8]byte
+	_, _ = rand.Read(suffix[:])
+	return hint[:min(15, len(hint))] + "-" + hex.EncodeToString(suffix[:])
 }
 
-// RequireUserAbsent is the strict pre-test counterpart of CleanupUser. It stops
-// the test before any mutation if a stale account or private group cannot be
-// removed.
-func RequireUserAbsent(t interface {
+type fixtureTest interface {
 	Helper()
 	Fatalf(string, ...any)
-}, name string, force bool) {
+	Errorf(string, ...any)
+	Cleanup(func())
+}
+
+// Account owns one successful useradd observation. A name and a clean
+// preflight alone can never authorize removing a user or group.
+type Account struct {
+	name    string
+	created *localAccount
+}
+
+type localAccount struct {
+	uid, gid, gecos, home, shell string
+}
+
+func RequireUserAbsent(t fixtureTest, name string) *Account {
 	t.Helper()
-	if err := removeUser(name, force); err != nil {
-		t.Fatalf("%v", err)
+	if err := verifyAbsent(name); err != nil {
+		t.Fatalf("refusing integration fixture %q: %v", name, err)
+		return nil
 	}
+	account := &Account{name: name}
+	t.Cleanup(func() {
+		if err := account.Remove(); err != nil {
+			t.Errorf("cleanup integration fixture %q: %v", name, err)
+		}
+	})
+	return account
 }
 
-// testAccountName reports whether name is one this suite may delete. removeUser
-// runs `userdel -r -f` as root from every fixture in the tree, which is the exact
-// combination internal/user documents as unsafe for the production path, and it
-// took whatever name it was handed. A typo or a fixture reusing a real login
-// would have taken that account and its home directory with it.
 func testAccountName(name string) bool {
-	if !validate.Username(name) {
-		return false
-	}
-	for _, prefix := range []string{"xxvcc-", "lta"} {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
+	return validate.Username(name) && (strings.HasPrefix(name, "xxvcc-") || strings.HasPrefix(name, "lta"))
 }
 
-func removeUser(name string, force bool) error {
+func verifyAbsent(name string) error {
 	if !testAccountName(name) {
-		return fmt.Errorf("refusing to remove %q: integration cleanup only deletes accounts in this suite's own namespace", name)
+		return fmt.Errorf("outside integration namespace")
 	}
-	args := []string{"-r"}
-	if force {
-		args = append(args, "-f")
-	}
-	args = append(args, "--", name)
-	out, removeErr := runUserdel(args...)
 	if err := confirmUserAbsent(name); err != nil {
-		if removeErr != nil {
-			return fmt.Errorf("cleanup integration user %q: userdel failed: %v%s; %w",
-				name, removeErr, commandDiagnostic(out), err)
-		}
-		return fmt.Errorf("cleanup integration user %q: userdel reported success but %w", name, err)
-	}
-	if err := removeSameNameGroup(name); err != nil {
 		return err
 	}
-	if err := confirmUserAbsent(name); err != nil {
-		return fmt.Errorf("cleanup integration user %q: account reappeared during private-group cleanup: %w", name, err)
+	if _, exists, err := readAccount(name); err != nil || exists {
+		return errors.Join(fmt.Errorf("cannot prove local account absence"), err)
+	}
+	if _, err := lookupSystemGroup(name); err == nil {
+		return fmt.Errorf("same-name group already exists")
+	} else {
+		var unknown user.UnknownGroupError
+		if !errors.As(err, &unknown) {
+			return fmt.Errorf("cannot verify group absence: %w", err)
+		}
+	}
+	state, err := inspectLocalGroupDatabase(name)
+	if err != nil || state.group || state.gshadow {
+		return errors.Join(fmt.Errorf("cannot prove local group and gshadow absence"), err)
+	}
+	for _, root := range []string{homeRoot, "/var/mail", "/var/spool/mail"} {
+		path := filepath.Join(root, name)
+		if _, err := statFixturePath(path); !os.IsNotExist(err) {
+			return errors.Join(fmt.Errorf("cannot prove absence of %s", path), err)
+		}
 	}
 	return nil
+}
+
+func readAccount(name string) (localAccount, bool, error) {
+	data, err := readBoundedDatabase(passwdDatabasePath, false)
+	if err != nil {
+		return localAccount{}, false, err
+	}
+	var account localAccount
+	found := false
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, name+":") {
+			continue
+		}
+		f := strings.Split(line, ":")
+		if found || len(f) != 7 {
+			return localAccount{}, false, fmt.Errorf("ambiguous local passwd entry")
+		}
+		account = localAccount{uid: f[2], gid: f[3], gecos: f[4], home: f[5], shell: f[6]}
+		found = true
+	}
+	return account, found, nil
+}
+
+// Runner mirrors the account manager's command interface without importing
+// internal/user, whose integration suite also uses this package.
+type Runner interface {
+	Run(string, ...string) error
+	RunInput(string, string, ...string) error
+	Look(string) bool
+}
+
+type observingRunner struct {
+	Runner
+	account *Account
+}
+
+// Observe records successful tool-created fixtures, including the exact
+// marker change performed by usermod during invitation.
+func (a *Account) Observe(r Runner) Runner {
+	return observingRunner{Runner: r, account: a}
+}
+
+func (r observingRunner) Run(command string, args ...string) error {
+	if command == "useradd" {
+		return r.account.create(args, func() error { return r.Runner.Run(command, args...) })
+	}
+	if command == "usermod" && len(args) == 3 && args[0] == "-c" && args[2] == r.account.name {
+		if err := r.account.verifyOwner(); err != nil {
+			return err
+		}
+		if err := r.Runner.Run(command, args...); err != nil {
+			return err
+		}
+		r.account.created.gecos = args[1]
+		return r.account.verifyOwner()
+	}
+	return r.Runner.Run(command, args...)
+}
+
+func (a *Account) Add(args ...string) error {
+	return a.create(args, func() error {
+		out, err := exec.Command("useradd", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("useradd: %w%s", err, commandDiagnostic(out))
+		}
+		return nil
+	})
+}
+
+func (a *Account) create(args []string, run func() error) error {
+	if len(args) == 0 || args[len(args)-1] != a.name || a.created != nil {
+		return fmt.Errorf("unexpected fixture identity")
+	}
+	if err := verifyAbsent(a.name); err != nil {
+		return err
+	}
+	if err := run(); err != nil {
+		return err
+	}
+	entry, exists, err := readAccount(a.name)
+	if err != nil || !exists {
+		return errors.Join(fmt.Errorf("cannot verify successful useradd"), err)
+	}
+	uid, uidErr := strconv.Atoi(entry.uid)
+	gid, gidErr := strconv.Atoi(entry.gid)
+	if uidErr != nil || gidErr != nil || uid < 1000 || !validate.AccountID(uid) || !validate.AccountID(gid) ||
+		entry.home != filepath.Join(homeRoot, a.name) || entry.shell == "" {
+		return fmt.Errorf("unsafe fixture identity")
+	}
+	for idx, arg := range args[:len(args)-1] {
+		if (arg == "-u" && args[idx+1] != entry.uid) || (arg == "-c" && args[idx+1] != entry.gecos) ||
+			(arg == "-s" && args[idx+1] != entry.shell) {
+			return fmt.Errorf("created identity differs from useradd request")
+		}
+	}
+	a.created = &entry
+	return a.verifyOwner()
+}
+
+func (a *Account) verifyOwner() error {
+	if !testAccountName(a.name) || a.created == nil {
+		return fmt.Errorf("no successful useradd witness")
+	}
+	pw, ok, err := readAccount(a.name)
+	if err != nil || !ok || pw != *a.created {
+		return errors.Join(fmt.Errorf("fixture passwd identity changed"), err)
+	}
+	account, err := lookupSystemUser(a.name)
+	if err != nil || account.Username != a.name || account.Uid != pw.uid || account.Gid != pw.gid || account.HomeDir != pw.home {
+		return errors.Join(fmt.Errorf("fixture NSS identity changed"), err)
+	}
+	return nil
+}
+
+// Remove deliberately omits userdel --force. Unexpected user, group or Home
+// state fails the test and is left for disposal with the isolated test host.
+func (a *Account) Remove() error {
+	if a.created == nil {
+		return verifyAbsent(a.name)
+	}
+	_, live, err := readAccount(a.name)
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	if live {
+		if err := a.verifyOwner(); err != nil {
+			return err
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(a.created.home, &st); err == nil {
+			if st.Mode&unix.S_IFMT != unix.S_IFDIR || strconv.FormatUint(uint64(st.Uid), 10) != a.created.uid {
+				return fmt.Errorf("unverified fixture Home")
+			}
+		} else if !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		out, removeErr := runUserdel("-r", "--", a.name)
+		if err := confirmUserAbsent(a.name); err != nil {
+			return errors.Join(fmt.Errorf("userdel did not remove fixture%s: %w", commandDiagnostic(out), err), removeErr)
+		}
+		if removeErr != nil {
+			cleanupErr = fmt.Errorf("userdel removed fixture but reported incomplete cleanup%s: %w", commandDiagnostic(out), removeErr)
+		}
+	}
+	if err := verifyAbsent(a.name); err != nil {
+		return errors.Join(cleanupErr, err)
+	}
+	a.created = nil
+	return cleanupErr
 }
 
 func confirmUserAbsent(name string) error {
@@ -118,37 +278,6 @@ func confirmUserAbsent(name string) error {
 		return fmt.Errorf("cannot verify account absence: %w", err)
 	}
 	return fmt.Errorf("account still exists")
-}
-
-func removeSameNameGroup(name string) error {
-	state, inspectErr := inspectLocalGroupDatabase(name)
-	if inspectErr != nil {
-		return fmt.Errorf("cleanup integration group %q: cannot verify group/gshadow absence: %v", name, inspectErr)
-	}
-	if !state.group && !state.gshadow {
-		return nil
-	}
-	if !state.group {
-		return fmt.Errorf("cleanup integration group %q: orphaned gshadow entry remains without a local group", name)
-	}
-	out, removeErr := runGroupdel("--", name)
-	state, inspectErr = inspectLocalGroupDatabase(name)
-	if inspectErr != nil {
-		if removeErr != nil {
-			return fmt.Errorf("cleanup integration group %q: groupdel failed: %v%s; cannot verify group/gshadow absence: %v",
-				name, removeErr, commandDiagnostic(out), inspectErr)
-		}
-		return fmt.Errorf("cleanup integration group %q: groupdel reported success but group/gshadow absence cannot be verified: %v",
-			name, inspectErr)
-	}
-	if !state.group && !state.gshadow {
-		return nil
-	}
-	if removeErr != nil {
-		return fmt.Errorf("cleanup integration group %q: groupdel failed while group/gshadow residue still exists: %v%s",
-			name, removeErr, commandDiagnostic(out))
-	}
-	return fmt.Errorf("cleanup integration group %q: groupdel reported success but group/gshadow residue still exists", name)
 }
 
 func inspectLocalGroupDatabaseFiles(name string) (localGroupArtifacts, error) {

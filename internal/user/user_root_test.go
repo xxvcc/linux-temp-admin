@@ -16,13 +16,13 @@ func TestUserLifecycle(t *testing.T) {
 		t.Skip("no id")
 	}
 	passwdPath = "/etc/passwd" // use the real database
-	const name = "ltatestacct"
+	name := integrationtest.Name("ltatestacct")
 	// Refuse to start with stale state, then report any post-test cleanup failure.
-	integrationtest.RequireUserAbsent(t, name, false)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, false) })
+	fixture := integrationtest.RequireUserAbsent(t, name)
 
 	const generation = "0123456789abcdef0123456789abcdef"
 	m := New()
+	m.Runner = fixture.Observe(m.Runner)
 	reservedID, _, err := IdentityAllocationRange()
 	if err != nil {
 		t.Fatal(err)

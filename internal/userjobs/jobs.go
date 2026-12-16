@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -288,9 +289,13 @@ func crontabAbsent(name string) (bool, error) {
 		return false, nil
 	}
 	message := strings.TrimSpace(string(out))
-	if message == "no crontab for "+name ||
-		message == "crontab: no crontab for "+name ||
-		message == "crontab: can't open '"+name+"': No such file or directory" {
+	// A partial diagnostic left by a timed-out or interrupted inventory
+	// cannot prove absence. Require the normal no-crontab exit status.
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && !errors.Is(err, exec.ErrWaitDelay) &&
+		(message == "no crontab for "+name ||
+			message == "crontab: no crontab for "+name ||
+			message == "crontab: can't open '"+name+"': No such file or directory") {
 		return true, nil
 	}
 	return false, fmt.Errorf("inventory personal crontab for %s: %w: %s", name, err, message)
@@ -484,7 +489,15 @@ func namedSpoolArtifacts(directories []string, name string) ([]string, error) {
 		err = unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 		closeErr := unix.Close(fd)
 		if err == nil {
-			artifacts = append(artifacts, filepath.Join(directory, name))
+			path := filepath.Join(directory, name)
+			// Cronie stores user files in the parent of Debian and openSUSE
+			// spool directories. Only an actual configured directory is
+			// structural. Files and symlinks at those names remain evidence.
+			structural := st.Mode&unix.S_IFMT == unix.S_IFDIR &&
+				(slices.Contains(directories, path) || slices.Contains(atSpoolDirectories, path))
+			if !structural {
+				artifacts = append(artifacts, path)
+			}
 		} else if !errors.Is(err, unix.ENOENT) {
 			inspectErr := fmt.Errorf("inspect %s: %w", filepath.Join(directory, name), err)
 			if closeErr != nil {

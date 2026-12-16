@@ -4,10 +4,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"sort"
+
+	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
 	"github.com/xxvcc/linux-temp-admin/internal/registry"
 	"github.com/xxvcc/linux-temp-admin/internal/validate"
-	"os"
-	"sort"
 )
 
 func (a *App) cleanupExpired(args []string) int {
@@ -18,6 +19,7 @@ func (a *App) cleanupExpired(args []string) int {
 	fs.SetOutput(a.Err)
 	var compact bool
 	fs.BoolVar(&compact, "compact", false, "")
+	uniqueFlags(fs)
 	if !a.parseFlags(fs, args) {
 		return 1
 	}
@@ -77,7 +79,9 @@ func (a *App) accountIsOursAndLive(name string) (bool, error) {
 	if state == registeredLegacyIdentity {
 		return validate.AccountID(rec.UID) && rec.UID == pw.UID, nil
 	}
-	return state == registeredActive || state == registeredFirstFieldWitness || state == registeredQuarantine, nil
+	// Quarantine reserves only the name and UID. Its finalizer must remain
+	// armed, but any residual sudo or sshd grant must be swept.
+	return state == registeredActive || state == registeredFirstFieldWitness, nil
 }
 
 // accountNeedsAutoRevoke reports whether a managed auto-revoke task must be
@@ -216,20 +220,20 @@ func (a *App) compact() int {
 }
 
 func (a *App) compactLocked() int {
+	// Check under the lifecycle lock before touching any name-scoped grants.
+	// A missing registry can otherwise make an entire live fleet look orphaned.
+	records, err := a.Registry.List()
+	if err != nil {
+		a.errorf("%s: %v", a.P.M("无法读取注册表，停止清扫", "cannot read registry; stopping cleanup"), err)
+		a.audit("registry.compact", "", "fail", "registry unavailable before sweep", nil)
+		return 1
+	}
 	rc := 0
 	// A grant this sweep could not enumerate or could not remove must keep its
 	// auto-revoke task: cancelling the task is what leaves an orphaned NOPASSWD
 	// drop-in with nothing left to remove it.
 	grantSweepIncomplete := false
 	grantStillPresent := map[string]bool{}
-	// For sudoers, disappearance of the file removes the grant. SSH exceptions
-	// additionally require a confirmed daemon reload; a failed Remove must keep
-	// its retry task even when the drop-in was already unlinked.
-	pinIfStillOnDisk := func(user, path string) {
-		if _, err := os.Lstat(path); err == nil || !os.IsNotExist(err) {
-			grantStillPresent[user] = true
-		}
-	}
 	// Sweep the live grants BEFORE the registry rows: compacting drops the rows
 	// that name these accounts, and a grant nobody can name any more is a grant
 	// nobody will ever find.
@@ -269,10 +273,10 @@ func (a *App) compactLocked() int {
 			// whatever the outcome, which is the worst possible lie about a file that
 			// hands out passwordless root.
 			if err := a.Sudoers.Remove(u); err != nil {
-				a.errorf("%s: %v", a.P.M("无法移除孤儿 sudo 授权（该文件仍会在用户名被复用时立即生效，请手动删除）",
-					"could not remove an orphaned sudo grant (it re-arms the instant its username is reused; delete it by hand)"), err)
+				a.errorf("%s: %v", a.P.M("无法确认孤儿 sudo 授权已持久删除，请在复用用户名之前核实",
+					"could not confirm durable removal of an orphaned sudo grant; verify before reusing the name"), err)
 				rc = 1
-				pinIfStillOnDisk(u, a.Sudoers.FilePath(u))
+				grantStillPresent[u] = true
 				continue
 			}
 			a.info(a.P.M("已移除孤儿 sudo 授权："+a.Sudoers.FilePath(u),
@@ -285,8 +289,18 @@ func (a *App) compactLocked() int {
 	// account is gone fires forever and fails forever (and against a REMOVED binary
 	// after an uninstall). Scheduler.Orphans mirrors the two sweeps above, and
 	// globs the v1 prefix too.
+	// Inventory cannot see a recorded timer when its backend is unavailable.
+	// Pass that evidence to Cancel before the registry loses its only copy.
+	recorded := make(map[string]string)
+	var names []string
+	for _, rec := range records {
+		if rec.AutoUnit != "" {
+			recorded[rec.User] = rec.AutoUnit
+			names = append(names, rec.User)
+		}
+	}
 	if a.Scheduler != nil {
-		orphans, err := a.Scheduler.Orphans(a.accountNeedsAutoRevoke)
+		orphans, err := a.Scheduler.Orphans(a.accountNeedsAutoRevoke, names...)
 		if err != nil {
 			a.warnf("%v", err)
 			rc = 1
@@ -301,11 +315,21 @@ func (a *App) compactLocked() int {
 				rc = 1
 				continue
 			}
-			if err := a.Scheduler.Cancel(u, ""); err != nil {
+			// A previous unlink may have succeeded without syncing its parent.
+			// Such a grant is invisible to today's directory enumeration.
+			if a.Sudoers != nil {
+				if err := fsutil.SyncParentIfAbsent(a.Sudoers.FilePath(u)); err != nil {
+					a.warnf("%s: %v", a.P.M("无法确认 sudo 授权已删除，保留自动删除任务", "cannot confirm sudo grant removal, keeping auto-delete task"), err)
+					rc = 1
+					continue
+				}
+			}
+			if err := a.Scheduler.Cancel(u, recorded[u]); err != nil {
 				a.warnf("%s: %v", a.P.M("无法移除孤儿自动删除任务", "could not remove orphaned auto-delete task"), err)
 				rc = 1
 				continue
 			}
+			delete(recorded, u)
 			a.info(a.P.M("已移除孤儿自动删除任务："+u, "removed an orphaned auto-delete task: "+u))
 			a.audit("schedule.cleanup", u, "ok", "orphaned auto-revoke unit removed", nil)
 		}
@@ -322,6 +346,11 @@ func (a *App) compactLocked() int {
 		_, exists, err := a.lookupUser(rec.User)
 		if err != nil || exists {
 			return exists, err
+		}
+		// The scheduler may be missing, or a live account may have disappeared
+		// between the orphan pass and this final lookup.
+		if recorded[rec.User] != "" {
+			return false, fmt.Errorf("unverified recorded auto-revoke task for %s", rec.User)
 		}
 		if a.Users == nil {
 			return false, fmt.Errorf("verify absent account database for %s: user manager is unavailable", rec.User)

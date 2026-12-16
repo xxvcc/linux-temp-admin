@@ -93,6 +93,9 @@ var ErrNoReloadMechanism = errors.New("no running sshd could be asked to re-read
 // GrantResult describes what a grant actually achieved.
 type GrantResult struct {
 	Path string
+	// Report is the post-write effective configuration verdict. A caller still
+	// has to account for connection conditions a user-only probe cannot see.
+	Report sysinfo.LoginReport
 	// Reloaded says a request for the running sshd to re-read its configuration
 	// succeeded. When false, the drop-in is on disk and confirmed by a fresh config
 	// evaluation there, but no running daemon was reached; the invite must say so.
@@ -242,7 +245,8 @@ func (m *Manager) Grant(user string, groups []string, report sysinfo.LoginReport
 		// missing Include.
 		// Whether such an unevaluable rule downgrades the invite to UNVERIFIED is the
 		// caller's decision, taken from the same report; it is not this check's job.
-		if rep := sysinfo.CheckKeyLogin(cfg, user, groups); !rep.OK() {
+		rep := sysinfo.CheckKeyLogin(cfg, user, groups)
+		if !rep.OK() {
 			// Name the blocker that actually survived. A missing Include is only one
 			// possible cause: a Match block in a drop-in that sorts before this one
 			// wins the directive, and blaming the Include sent the operator to check a
@@ -261,7 +265,7 @@ func (m *Manager) Grant(user string, groups []string, report sysinfo.LoginReport
 		default:
 			return rollback(fmt.Errorf("sshd reload failed: %w", err), true)
 		}
-		res.Path = path
+		res.Path, res.Report = path, rep
 		return nil
 	})
 	if err != nil {
@@ -316,6 +320,11 @@ func (m *Manager) stageRemovalLocked(path string) (pendingExisted, staged bool, 
 		if err := validatePending(pending); err != nil {
 			return true, true, fmt.Errorf("unsafe pending sshd removal: %w", err)
 		}
+		// A previous attempt may have published the marker or removed the
+		// drop-in but failed its directory sync. Complete that step first.
+		if err := syncParent(pending); err != nil {
+			return true, true, fmt.Errorf("sync pending sshd removal: %w", err)
+		}
 	}
 	if !dropInExists {
 		return pendingExists, true, nil
@@ -359,6 +368,11 @@ func (m *Manager) finishRemovalLocked(path string) error {
 			return fmt.Errorf("the sshd exception was removed, but its removal could not be confirmed: %w", err)
 		}
 		return fmt.Errorf("the sshd exception was removed, but the reload failed: %w", err)
+	}
+	// Validation and reload can take long enough for an external manager to
+	// restore this name. Preserve the marker if removal is no longer proven.
+	if err := fsutil.SyncParentIfAbsent(path); err != nil {
+		return fmt.Errorf("verify sshd exception removal after reload: %w", err)
 	}
 	return clearPending(path + removePendingSuffix)
 }
@@ -547,16 +561,8 @@ func (m *Manager) ensureDir() error {
 	return nil
 }
 
-// MatchBlock renders the exception this package would write for report, so the
-// cli can show an operator who declined the automatic fix exactly what to apply
-// by hand — the same block, not a canned global directive.
+// MatchBlock renders a per-account exception without writing a policy file.
 func MatchBlock(user string, groups []string, report sysinfo.LoginReport) (string, error) {
-	// The same defence in depth Grant and Remove apply, and for a sharper reason:
-	// printSSHDFixHint renders this block as a copy-paste heredoc that the operator
-	// is told to write into a privileged sshd config and then reload. An
-	// unvalidated name embedding a newline would carry arbitrary extra directives
-	// into that paste, so refuse it here even though every current caller is
-	// already downstream of validation.
 	if !validate.Username(user) {
 		return "", fmt.Errorf("refusing an sshd match block for invalid username %q", user)
 	}

@@ -12,7 +12,7 @@ esac
 set -eu
 # Some systems link /bin/sh to Bash, which imports exported functions before
 # executing this file. Clear every command name we call before trusting PATH.
-for imported_name in id uname mktemp stat sha256sum openssl timeout awk grep tr od wc cp chmod chown mv \
+for imported_name in id uname date mktemp stat sha256sum openssl timeout awk grep tr od wc cp chmod chown mv \
   dirname mkdir rm sleep sync flock curl getent nslookup command printf ulimit echo umask export unset set trap exit return break ':' '['; do
   unset -f "$imported_name" 2>/dev/null || :
 done
@@ -58,7 +58,7 @@ case "$DEST" in
   *) fail "DEST must be an absolute path" ;;
 esac
 
-for command_name in id uname mktemp stat sha256sum openssl timeout awk grep tr od wc cp chmod chown mv \
+for command_name in id uname date mktemp stat sha256sum openssl timeout awk grep tr od wc cp chmod chown mv \
   dirname mkdir rm sleep sync flock curl; do
   command -v "$command_name" >/dev/null 2>&1 || fail "required command not found: $command_name"
 done
@@ -625,7 +625,12 @@ fetch() {
 }
 
 parse_mirror_manifest() {
-  awk -F '"' -v root="$MIRROR_ROOT" '
+  # GNU and BusyBox date both support @epoch. Compare canonical UTC seconds
+  # against the same 24-hour clock skew allowance as the receiver and CLI.
+  manifest_now=$(date -u +%s) || return 1
+  case "$manifest_now" in ''|*[!0-9]*) return 1 ;; esac
+  manifest_limit=$(date -u -d "@$((manifest_now + 86400))" '+%Y-%m-%dT%H:%M:%S') || return 1
+  awk -F '"' -v root="$MIRROR_ROOT" -v latest="$manifest_limit" '
     function digits(value) {
       return value != "" && value !~ /[^0-9]/
     }
@@ -653,14 +658,15 @@ parse_mirror_manifest() {
         maxday=28
         if ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) maxday=29
       }
-      return day >= 1 && day <= maxday
+      return day >= 1 && day <= maxday && substr(value, 1, 19) <= latest
     }
     NR == 1 && NF == 17 &&
       $1 == "{" && $2 == "version" && $3 == ":" &&
       $5 == "," && $6 == "tag" && $7 == ":" &&
       $9 == "," && $10 == "base_url" && $11 == ":" &&
       $13 == "," && $14 == "published_at" && $15 == ":" && $17 == "}" &&
-      $4 != "" && $8 == "v" $4 && $12 == root "/v" $4 && valid_published_at($16) {
+      $4 ~ /^([2-9]|[1-9][0-9]+)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$/ &&
+      $8 == "v" $4 && $12 == root "/v" $4 && valid_published_at($16) {
         version=$4
         valid=1
       }
@@ -743,9 +749,6 @@ if [ "$release" = latest ]; then
       || fail "mirror latest manifest is invalid; refusing to hide a possible integrity incident"
     [ "${#expected_version}" -le "$MAX_RELEASE_VERSION_BYTES" ] \
       || fail "mirror latest manifest release version exceeds 128 ASCII bytes"
-    printf '%s\n' "$expected_version" \
-      | grep -Eq '^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$' \
-      || fail "mirror latest manifest contains an invalid release version"
     release_tag="v${expected_version}"
     mirror_base="${MIRROR_ROOT}/${release_tag}"
     github_base="${GITHUB_RELEASE_ROOT}/download/${release_tag}"
@@ -1039,6 +1042,13 @@ signed_version=$(read_release_version "$tmp/bin") \
   || fail "signed candidate has ambiguous release-version witnesses"
 if [ "$allow_downgrade" = 0 ] && [ -z "$signed_version" ]; then
   fail "signed candidate has no static release-version witness; explicit pinned recovery is required"
+fi
+# Only the GitHub Latest fallback lacks an exact selected tag. Apply the
+# stable index policy to its authenticated version before running any probe.
+if [ -z "$expected_version" ]; then
+  case "$signed_version" in
+    ''|0.*|1.*|*-*) fail "GitHub Latest requires a signed version witness for a final v2 or later release" ;;
+  esac
 fi
 [ -z "$expected_version" ] || [ -z "$signed_version" ] || [ "$signed_version" = "$expected_version" ] \
   || fail "downloaded binary version does not match LTA_RELEASE"

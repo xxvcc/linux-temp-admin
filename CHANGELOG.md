@@ -2,7 +2,50 @@
 
 All notable changes to this project are documented here.
 
-## Unreleased
+## v2.10.11 - 2026-12-16
+
+- Handle immediate cancellation during hidden key input, restore terminal
+  settings and bound the paste buffer. Reject incomplete credential bundles.
+  Verify every home path component before writing authorized keys and retry
+  the home directory sync even when the SSH directory is already visible.
+- Read ports, hours and UID options as decimal. Reject duplicate options,
+  incomplete revoke identity pairs and empty explicit users, hosts or upgrade
+  sources. Reject malformed address replies and ambiguous SSH ports.
+- Retain recorded timers and recovery data when cleanup cannot be confirmed.
+  Remove residual grants during quarantine, recheck file removal after sync,
+  and distinguish failed account and cron queries from confirmed absence.
+- Require signed stable v2 or newer binaries on GitHub Latest fallback.
+  Check signing key consistency, reject noncanonical checksum files and stop
+  release automation on failed tool checks or stable release lookups.
+- Add SSH app instructions and a local Bash importer to key invites. Keep the
+  private key separate from commands, hide pasted input and check SHA-256
+  before saving `~/.ssh/<username>.key` with mode `0600`. Create a missing
+  `~/.ssh` with mode `0700`, check existing directories without changing their
+  permissions and refuse to overwrite a key path. Include a matching SSH command.
+  Tell recipients to run both commands under their own account on the device
+  they connect from. Warn against pasting keys or running either command on
+  the target VPS. Show the current user, device name and save path
+  before pasting so they can cancel with `Ctrl+C`.
+- Honor explicit negative invite flags, reject duplicate choices and require
+  named sudo consent with non-terminal input. Report SSH refusal and remaining
+  uncertainty after a repair, and disclose changes to MFA and access rules
+  before applying them.
+- Bound invitation pipe writes, roll back on broken or short writes and
+  preserve a credential-free delivery marker across crashes for `doctor`.
+  Block reuse until cleanup. Refuse to recreate a lost registry when the
+  identity sequence shows prior use.
+- Recover an interrupted passwd marker transition only with matching identity
+  and private group evidence. Recheck identity around login disable, verify
+  timers and queued jobs after submission, and distinguish historical settings,
+  observed grants, expiry, quarantine and partial cleanup in status and audit.
+  Recognize standard cron spool subdirectories.
+- Prevent implicit replacement of shared commands by development builds.
+  Recheck forced upgrade consent, retry directory sync after a previous unlink,
+  align stable manifest validation and verify the independent digest before
+  reading a signing manifest. Check complete mirror copies before publication.
+- Raise the Go build and release floor to 1.26.12 and update x/crypto to
+  v0.62.0 with its x/sys and x/term dependencies. Isolate privileged test
+  accounts by run and exercise mirror fallback under ARM64 emulation.
 
 ## v2.10.10 - 2026-10-29
 

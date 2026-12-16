@@ -14,7 +14,10 @@ func SystemdBooted() (bool, error) {
 }
 
 func systemdBooted(bootMarker, initComm string) (bool, error) {
-	if _, err := os.Stat(bootMarker); err == nil {
+	if info, err := os.Stat(bootMarker); err == nil {
+		if !info.IsDir() {
+			return false, fmt.Errorf("systemd boot marker %s is not a directory", bootMarker)
+		}
 		return true, nil
 	} else if !os.IsNotExist(err) {
 		return false, fmt.Errorf("inspect systemd boot marker: %w", err)

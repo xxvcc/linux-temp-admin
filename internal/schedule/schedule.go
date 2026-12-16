@@ -34,7 +34,8 @@ type System interface {
 	// body contains that exact standalone command.
 	ScheduleAt(command string, deadline time.Time) (jobID string, err error)
 	// RemoveAtJobsFor removes queued jobs matching a known standalone revoke
-	// command selected by command's legacy-compatible prefix.
+	// command. A full generation-bound selector only matches that exact job.
+	// A legacy selector sweeps all known command forms for the name.
 	RemoveAtJobsFor(command string) error
 	// AtJobs returns queued job bodies and their generated owner UID so uninstall
 	// can inventory root-created jobs whose registry row has been lost. Missing
@@ -287,6 +288,19 @@ func (s *Scheduler) scheduleSystemd(user string, uid int, generation string, dea
 	if err := s.Sys.Systemctl("enable", "--now", unit+".timer"); err != nil {
 		return "", s.rollbackFailedEnable(unit, servicePath, timerPath, err)
 	}
+	// A successful enqueue is not proof the intended task is executable.
+	// Verify before the caller can activate an account or retire its old timer.
+	verify := s.ValidSchedule
+	if s.UnitPrefix == config.QuarantineUnitPrefix {
+		verify = s.ValidQuarantine
+	}
+	valid, err := verify(user, uid, generation, unit, deadline)
+	if err != nil || !valid {
+		if err == nil {
+			err = errors.New("timer does not match its intended identity, deadline or persistent state")
+		}
+		return "", s.rollbackFailedEnable(unit, servicePath, timerPath, fmt.Errorf("verify scheduled timer: %w", err))
+	}
 	return unit, nil
 }
 
@@ -421,12 +435,20 @@ func (s *Scheduler) scheduleAt(user string, uid int, generation string, deadline
 	}
 	if !atqueue.ValidJobID(id) {
 		cause := fmt.Errorf("at scheduler returned invalid job id %q", id)
-		if cleanupErr := s.Sys.RemoveAtJobsFor(s.revokeAtNeedle(user)); cleanupErr != nil {
+		if cleanupErr := s.Sys.RemoveAtJobsFor(command); cleanupErr != nil {
 			return "", errors.Join(cause, fmt.Errorf("sweep jobs after invalid at id: %w", cleanupErr))
 		}
 		return "", cause
 	}
-	return "at:" + id, nil
+	unit := "at:" + id
+	valid, err := s.ValidSchedule(user, uid, generation, unit, deadline)
+	if err != nil || !valid {
+		if err == nil {
+			err = errors.New("job does not match its intended identity, deadline or persistent state")
+		}
+		return "", errors.Join(fmt.Errorf("verify scheduled at job: %w", err), s.Sys.RemoveAtJobsFor(command))
+	}
+	return unit, nil
 }
 
 // Cancel removes the auto-revoke task for user. It always sweeps a matching at
@@ -639,7 +661,7 @@ func schedulePathExists(path string) (bool, error) {
 func removeIfNotSymlink(path string) (bool, error) {
 	fi, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return false, nil
+		return false, fsutil.SyncParentIfAbsent(path)
 	}
 	if err != nil {
 		return false, err

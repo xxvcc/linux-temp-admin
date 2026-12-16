@@ -219,6 +219,16 @@ func TestPrivateGroupPasswordValidationDoesNotDependOnGShadow(t *testing.T) {
 }
 
 func TestReconcileAccountDatabaseRemovesOnlyProvenPrivateGroup(t *testing.T) {
+	t.Run("sequential witness requires identical UID and GID", func(t *testing.T) {
+		contents := accountDBLiveContents()
+		contents.passwd = ""
+		setAccountDBContents(t, contents)
+		f := &fakeRunner{available: map[string]bool{"groupdel": true}}
+		err := absentAccountManager(f).ReconcileAccountDatabaseAfterDeletion(accountDBTestName, accountDBTestID+1, accountDBTestID, true)
+		if err == nil || len(f.calls) != 0 {
+			t.Fatalf("inconsistent sequential identity reached helper: calls=%v, err=%v", f.calls, err)
+		}
+	})
 	t.Run("successful groupdel", func(t *testing.T) {
 		contents := accountDBLiveContents()
 		contents.passwd = ""

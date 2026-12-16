@@ -84,6 +84,50 @@ func TestWriteAuthorizedKeysReportsSSHDirectorySyncFailure(t *testing.T) {
 	}
 }
 
+func TestWriteAuthorizedKeysRejectsUnsafeHomePath(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("requires root")
+	}
+	base := t.TempDir()
+	home := filepath.Join(base, "user")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	chownTestUserOrSkip(t, home)
+	if err := os.Symlink(base, filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{base + "/link/user", base + "/./user", home + "/"} {
+		if err := WriteAuthorizedKeys(path, testUID, testGID, []byte("ssh-ed25519 AAAAExample\n")); err == nil {
+			t.Errorf("unsafe directory accepted: %s", path)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".ssh")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected mutation under unsafe path: %v", err)
+	}
+}
+
+func TestWriteAuthorizedKeysRetriesHomeSync(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("requires root")
+	}
+	home := t.TempDir()
+	chownTestUserOrSkip(t, home)
+	old := syncSSHHomeDirectory
+	t.Cleanup(func() { syncSSHHomeDirectory = old })
+	wantErr := errors.New("home sync failed")
+	syncSSHHomeDirectory = func(*os.File) error { return wantErr }
+	for i := 1; i <= 2; i++ {
+		err := WriteAuthorizedKeys(home, testUID, testGID, []byte("ssh-ed25519 AAAAExample\n"))
+		if !errors.Is(err, wantErr) {
+			t.Errorf("attempt %d did not require a successful home sync: %v", i, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".ssh", "authorized_keys")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected key file after failed sync: %v", err)
+	}
+}
+
 func TestWriteAuthorizedKeysRefusesSymlink(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("requires root")

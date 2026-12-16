@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/xxvcc/linux-temp-admin/internal/expiry"
+	"github.com/xxvcc/linux-temp-admin/internal/sshdconf"
 	"github.com/xxvcc/linux-temp-admin/internal/sshkey"
+	"github.com/xxvcc/linux-temp-admin/internal/sysinfo"
 )
 
 // The Login: field is the only thing telling the operator whether this key will
@@ -144,5 +146,92 @@ func TestInviteBundleExpiresIsUnambiguous(t *testing.T) {
 	perm := render(t, inviteBundle{verified: true, permanent: true, expires: "never (does not expire or auto-delete)"})
 	if strings.Contains(perm, "server local") {
 		t.Fatalf("permanent invite = %q, want no server-local suffix", perm)
+	}
+}
+
+func TestSSHDRepairReportsFinalUncertainty(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		before, after, connection, reloaded bool
+		wantVerified                        bool
+	}{
+		{"confirmed", false, false, false, true, true},
+		{"new address condition", false, true, false, true, false},
+		{"prior condition", true, false, false, true, false},
+		{"new Match condition", false, false, true, true, false},
+		{"reload unavailable", false, false, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := newTestApp(t, "")
+			a.SSHDHasUnverifiableMatch = func(existing bool) bool {
+				if !existing {
+					t.Error("post-write scan must use the real account")
+				}
+				return tc.connection
+			}
+			plan := loginPlan{fixSSHD: true}
+			if tc.before {
+				plan.report.Unverifiable = []string{"earlier condition"}
+			}
+			res := sshdconf.GrantResult{Reloaded: tc.reloaded}
+			if tc.after {
+				res.Report.Unverifiable = []string{"new condition"}
+			}
+			a.applySSHDGrant(&plan, res)
+			if plan.verified != tc.wantVerified || (plan.unverified == "") != tc.wantVerified {
+				t.Fatalf("incorrect verdict: %+v", plan)
+			}
+		})
+	}
+}
+
+func TestSSHDRepairSummaryNamesConcessions(t *testing.T) {
+	const conf = "pubkeyauthentication no\nauthenticationmethods publickey,password\nallowusers other\nallowgroups other\nauthorizedkeysfile /custom/%u\npubkeyacceptedalgorithms ssh-rsa\n"
+	a, errb := interactiveApp(t, "y\n", conf)
+	a.SSHD = &sshdconf.Manager{Dir: t.TempDir()}
+	plan, ok := a.planLogin("guest", false, "ask", false)
+	if !ok || !plan.fixSSHD {
+		t.Fatal("missing repair plan")
+	}
+	for _, text := range []string{errb.String(), a.loginSummary(plan, "guest")} {
+		for _, want := range []string{"MFA", "AuthenticationMethods", "AllowUsers", "AllowGroups", "AuthorizedKeysFile", "PubkeyAuthentication", "ssh-ed25519"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("repair description missing %q", want)
+			}
+		}
+	}
+}
+
+func TestSSHDRefusalIsNeverRepairedAndHintsDoNotEditManagedFiles(t *testing.T) {
+	for _, password := range []bool{true, false} {
+		a, errb := interactiveApp(t, "y\n", "pubkeyauthentication yes\npasswordauthentication yes\nrefuseconnection yes\n")
+		a.SSHD = &sshdconf.Manager{}
+		if _, ok := a.planLogin("guest", password, "yes", false); ok || !strings.Contains(errb.String(), "RefuseConnection yes") {
+			t.Fatalf("explicit refusal ignored for password=%t: %s", password, errb.String())
+		}
+	}
+	a, errb := interactiveApp(t, "", "pubkeyauthentication no\n")
+	a.SSHD = &sshdconf.Manager{}
+	if _, ok := a.planLogin("guest", false, "no", true); ok {
+		t.Fatal("unexpected repair plan")
+	}
+	text := errb.String()
+	if !strings.Contains(text, "--fix-sshd") || strings.Contains(text, "cat >") || strings.Contains(text, ".conf") || strings.Contains(text, "<<") {
+		t.Fatalf("unsafe manual repair hint: %s", text)
+	}
+}
+
+func TestSSHDRepairDeclinesAdditionalPolicyChanges(t *testing.T) {
+	a, _ := interactiveApp(t, "y\n", "pubkeyauthentication no\n")
+	a.SSHD = &sshdconf.Manager{}
+	plan, ok := a.planLogin("guest", false, "ask", false)
+	if !ok || !plan.fixSSHD {
+		t.Fatal("missing repair plan")
+	}
+	a.SSHDConfig = func(string) (*sysinfo.SSHDConfig, error) {
+		return sysinfo.ParseSSHD("pubkeyauthentication no\nauthenticationmethods publickey,password\n"), nil
+	}
+	if a.confirmLogin("guest", []string{"guest"}, &plan) {
+		t.Fatal("previously undisclosed MFA change accepted")
 	}
 }

@@ -675,3 +675,26 @@ func TestEnsureAtdPersistsOnNonSystemdHosts(t *testing.T) {
 		t.Fatalf("rc-update invocation = %q, want %q", got, want)
 	}
 }
+
+func TestRemoveAtJobsForSubmissionKeepsOtherGenerations(t *testing.T) {
+	dir := t.TempDir()
+	removed := filepath.Join(dir, "removed")
+	s := newScheduler(dir, realSystem{})
+	command := s.RevokeCommand("xxvcc-a1", 1001, strings.Repeat("a", 32))
+	other := s.RevokeCommand("xxvcc-a1", 1001, strings.Repeat("b", 32))
+	writeCommand(t, dir, "atq", "printf '1 x\\n2 x\\n'; [ -f '"+removed+"' ] || printf '3 x\\n'")
+	writeCommand(t, dir, "at", `case "$2" in
+1) printf '%s\n' '# atrun uid=0 gid=0' '`+other+`' ;;
+2) printf '%s\n' '# atrun uid=1001 gid=1001' '`+command+`' ;;
+3) [ ! -f '`+removed+`' ] || exit 1
+   printf '%s\n' '# atrun uid=0 gid=0' '`+command+`' ;;
+esac`)
+	writeCommand(t, dir, "atrm", "printf '%s\\n' \"$1\" >> '"+removed+"'")
+	t.Setenv("PATH", dir)
+	if err := (realSystem{}).RemoveAtJobsFor(command); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(removed); err != nil || string(got) != "3\n" {
+		t.Fatalf("removed jobs = %q, err=%v", got, err)
+	}
+}

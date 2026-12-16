@@ -3,6 +3,7 @@ package netdetect
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -136,5 +137,26 @@ func TestLocalPublicIPPrefersV4Metadata(t *testing.T) {
 	d.MetadataServices = []string{v4.URL}
 	if ip, ok := d.LocalPublicIP(2 * time.Second); !ok || ip != "8.8.4.4" {
 		t.Fatalf("LocalPublicIP = %q, %v; want the v4 metadata address to win", ip, ok)
+	}
+}
+
+func TestDetectorRequiresOneCompleteAddress(t *testing.T) {
+	for _, tc := range []struct{ name, reply, want string }{
+		{"embedded LF", "8.8.\n8.8", ""},
+		{"embedded CR", "8.8.\r8.8", ""},
+		{"truncated reply", "8.8.8.8" + strings.Repeat(" ", 249) + "extra", ""},
+		{"CRLF", " 8.8.8.8\r\n", "8.8.8.8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			defer srv.Close()
+			d := New()
+			d.ExternalServices = []string{srv.URL}
+			if got, ok := d.PublicIP(time.Second); got != tc.want || ok != (tc.want != "") {
+				t.Fatalf("got %q, %v; want %q", got, ok, tc.want)
+			}
+		})
 	}
 }

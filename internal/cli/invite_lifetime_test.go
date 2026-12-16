@@ -71,7 +71,7 @@ func TestInviteLifetimePlanningAndConfirmation(t *testing.T) {
 				t.Fatalf("cancelled invite rc=%d: %s", rc, errb.String())
 			}
 			summary := out.String()
-			for _, want := range []string{tc.lifetime, "auto-delete=" + tc.automatic, "sudo=no"} {
+			for _, want := range []string{tc.lifetime, "auto-delete=" + tc.automatic, "managed-sudo=no"} {
 				if !strings.Contains(summary, want) {
 					t.Fatalf("summary missing %q: %s", want, summary)
 				}
@@ -117,7 +117,7 @@ func invitePlanningApp(t *testing.T, input string, tty bool) (*App, *strings.Bui
 		return sysinfo.ParseSSHD("pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys\n"), nil
 	}
 	binDir := t.TempDir()
-	for _, name := range []string{"id", "useradd", "usermod", "chage", "userdel", "groupdel"} {
+	for _, name := range []string{"id", "useradd", "usermod", "chage", "userdel", "groupdel", "sudo", "visudo"} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}

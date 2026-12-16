@@ -587,6 +587,8 @@ const (
 	BlockDenyGroups
 	// BlockPasswordDisabled is `PasswordAuthentication no` (password login only).
 	BlockPasswordDisabled
+	// BlockRefuseConnection is an explicit rejection before authentication.
+	BlockRefuseConnection
 )
 
 // String names the offending directive. It is a stable identifier for logs and
@@ -611,6 +613,8 @@ func (b Blocker) String() string {
 		return "DenyGroups"
 	case BlockPasswordDisabled:
 		return "PasswordAuthentication no"
+	case BlockRefuseConnection:
+		return "RefuseConnection yes"
 	}
 	return "unknown"
 }
@@ -754,12 +758,23 @@ func CheckPasswordLogin(c *SSHDConfig, user string, groups []string) LoginReport
 // count as denial. Erring toward "allowed" would print an invite that sshd
 // refuses; erring toward "denied" only ever costs a needless warning.
 func checkAccess(c *SSHDConfig, user string, groups []string, r *LoginReport) {
+	// Older versions of OpenSSH omit this directive. Never offer to override
+	// an explicit refusal, regardless of which credential is being considered.
+	for _, value := range c.Values("refuseconnection") {
+		if yes(value) {
+			r.block(BlockRefuseConnection, value)
+			break
+		}
+		if !strings.EqualFold(value, "no") {
+			r.Unverifiable = append(r.Unverifiable, "sshd returned an unknown RefuseConnection value")
+		}
+	}
 	// Deny: fail closed. An entry whose user half matches counts as a denial even
 	// if an address half would have narrowed it, because we cannot prove it would not.
 	if deny := c.Values("denyusers"); len(deny) > 0 && matchesUser(deny, []string{user}) {
 		r.block(BlockDenyUsers, strings.Join(deny, " "))
 	}
-	if deny := c.Values("denygroups"); len(deny) > 0 && matchesUser(deny, groups) {
+	if deny := c.Values("denygroups"); len(deny) > 0 && matchesGroup(deny, groups) {
 		r.block(BlockDenyGroups, strings.Join(deny, " "))
 	}
 	// Allow: require a conclusive match. An address-qualified entry yields no verdict
@@ -783,7 +798,7 @@ func checkAccess(c *SSHDConfig, user string, groups []string, r *LoginReport) {
 	if allow := c.Values("allowgroups"); len(allow) > 0 {
 		// AllowGroups takes bare group names; sshd gives it no user@host form, so it
 		// is always decidable.
-		if !matchesUser(allow, groups) {
+		if !matchesGroup(allow, groups) {
 			r.block(BlockAllowGroups, strings.Join(allow, " "))
 		}
 	}
@@ -931,6 +946,21 @@ func userHalf(pattern string, names []string) bool {
 	if i := strings.Index(pattern, "@"); i >= 0 {
 		pattern = pattern[:i]
 	}
+	return matchesName(pattern, names)
+}
+
+// Group names, including domain-qualified ones, use the full pattern.
+// Only AllowUsers and DenyUsers interpret @ as an address separator.
+func matchesGroup(patterns, groups []string) bool {
+	for _, pattern := range patterns {
+		if matchesName(pattern, groups) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesName(pattern string, names []string) bool {
 	for _, n := range names {
 		if n == "" {
 			continue

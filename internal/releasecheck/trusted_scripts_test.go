@@ -539,14 +539,14 @@ func TestPrepareRejectsFailingGoVersionCommandWithValidLookingOutput(t *testing.
 		t.Fatal(err)
 	}
 	mockGo := filepath.Join(binDir, "go")
-	if err := os.WriteFile(mockGo, []byte("#!/bin/sh\necho 'go version go1.26.10 linux/amd64'\nexit 23\n"), 0o700); err != nil {
+	if err := os.WriteFile(mockGo, []byte("#!/bin/sh\necho 'go version go1.26.12 linux/amd64'\nexit 23\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(dir, "gate-passed")
 	script := filepath.Join(dir, "version-gate.sh")
 	body := `#!/bin/bash
 set -Eeuo pipefail
-GO_VERSION=go1.26.10
+GO_VERSION=go1.26.12
 ` + versionGate + `
 : > "$TEST_MARKER"
 `
@@ -2346,11 +2346,20 @@ func TestOfflineSigningProducesBundleBoundToSelectedKey(t *testing.T) {
 }
 
 func TestOfflineSigningBoundsSnapshotBeforeManifestValidation(t *testing.T) {
+	checkOfflineInputRejected(t, "TAG", bytes.Repeat([]byte{'v'}, (1<<20)+1), "bounded-copy limit")
+}
+
+func TestOfflineSigningAuthenticatesManifestBeforeParsingEntries(t *testing.T) {
+	checkOfflineInputRejected(t, "PREPARED_SHA256SUMS", []byte("unexpected entry\n"), "prepared manifest hash differs")
+}
+
+func checkOfflineInputRejected(t *testing.T, name string, replacement []byte, expected string) {
+	t.Helper()
 	dir := t.TempDir()
 	prepared := filepath.Join(dir, "prepared")
 	publicKey := strings.Repeat("11", 32)
 	manifestHash := writePreparedRelease(t, prepared, publicKey+"\n")
-	if err := os.WriteFile(filepath.Join(prepared, "TAG"), bytes.Repeat([]byte{'v'}, (1<<20)+1), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(prepared, name), replacement, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2379,13 +2388,13 @@ func TestOfflineSigningBoundsSnapshotBeforeManifestValidation(t *testing.T) {
 	}
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		t.Fatalf("offline signer accepted oversized metadata: %s", out)
+		t.Fatalf("offline signer accepted invalid %s: %s", name, out)
 	}
-	if !strings.Contains(string(out), "bounded-copy limit") {
-		t.Fatalf("unexpected oversized-input rejection: %s", out)
+	if !strings.Contains(string(out), expected) {
+		t.Fatalf("unexpected %s rejection: %s", name, out)
 	}
 	if _, err := os.Lstat(signed); !os.IsNotExist(err) {
-		t.Fatalf("oversized input left signed output behind: %v", err)
+		t.Fatalf("invalid %s left signed output behind: %v", name, err)
 	}
 }
 
@@ -2516,6 +2525,135 @@ func TestBothOnlineReleaseScriptsClearTheSameInheritedVariables(t *testing.T) {
 		for _, required := range []string{"GNUPGHOME", "GPG_TTY"} {
 			if !vars[required] {
 				t.Errorf("%s-release.sh does not unset %s before verifying the release tag", name, required)
+			}
+		}
+	}
+}
+
+func TestTransferredManifestCanonicalBytes(t *testing.T) {
+	stage := workflowRunStep(t, "../../.github/workflows/stage-release.yml", "Validate transferred artifact")
+	prepare := shellRegion(t, readReleaseFile(t, "../../scripts/prepare-release.sh"),
+		"for name in linux-temp-admin-linux-amd64 linux-temp-admin-linux-arm64 SHA256SUMS; do", "\nfor arch in amd64 arm64; do")
+	mirror := shellRegion(t, workflowRunStep(t, "../../.github/workflows/mirror-release.yml", "Verify checksums and ed25519 signatures"),
+		"python3 - rel/SHA256SUMS", "\nfor arch in amd64 arm64; do")
+	for dir, script := range map[string]string{"dist": stage, "ci": prepare, "rel": mirror} {
+		t.Run(dir, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var canonical string
+			for _, arch := range []string{"amd64", "arm64"} {
+				for _, suffix := range []string{"", ".sig"} {
+					if dir != "rel" && suffix != "" {
+						continue
+					}
+					name := "linux-temp-admin-linux-" + arch + suffix
+					if err := os.WriteFile(filepath.Join(root, dir, name), []byte(name), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					canonical += fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(name)), name)
+				}
+			}
+			for kind, data := range map[string]string{
+				"valid":            canonical,
+				"crlf":             strings.ReplaceAll(canonical, "\n", "\r\n"),
+				"missing final LF": strings.TrimSuffix(canonical, "\n"),
+				"uppercase":        strings.ToUpper(canonical[:64]) + canonical[64:],
+			} {
+				if err := os.WriteFile(filepath.Join(root, dir, "SHA256SUMS"), []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command("bash", "-c", "set -Eeuo pipefail\nwork=$PWD\n"+script+"\n")
+				cmd.Dir = root
+				cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+				if out, err := cmd.CombinedOutput(); (err == nil) != (kind == "valid") {
+					t.Errorf("%s: %v %s", kind, err, out)
+				}
+			}
+		})
+	}
+}
+
+func TestSignerTrustChecksRejectFailedCommands(t *testing.T) {
+	for script, end := range map[string]string{
+		"offline-sign-release.sh": "\nfor name in \"${prepared_files[@]}\" PREPARED_SHA256SUMS; do",
+		"publish-release.sh":      "\nBUNDLE_DIR=",
+	} {
+		t.Run(script, func(t *testing.T) {
+			body := shellRegion(t, readReleaseFile(t, "../../scripts/"+script), "[[ -f \"$trusted_signer\" && -x \"$trusted_signer\" ]]", end)
+			for _, fail := range []string{"none", "stat", "sha256sum", "version"} {
+				cmd := exec.Command("bash", "-c", `
+set -Eeuo pipefail
+trusted_signer=/bin/true
+LOCAL_COMMAND_TIMEOUT_SECONDS=1
+SIGNER_TIMEOUT_SECONDS=1
+LTA_TRUSTED_SIGNER_SHA256=abc
+local_with_timeout() { echo '0 755'; [[ "$FAIL" != stat ]]; }
+timeout() {
+  if [[ "$4" == sha256sum ]]; then
+    echo 'abc  /bin/true'
+    [[ "$FAIL" != sha256sum ]]
+  else
+    echo 'lta-release-offline-v1'
+    [[ "$FAIL" != version ]]
+  fi
+}
+`+body+"\necho accepted\n")
+				cmd.Env = []string{"PATH=/usr/bin:/bin", "FAIL=" + fail}
+				if out, err := cmd.CombinedOutput(); (err == nil) != (fail == "none") {
+					t.Errorf("failure at %s: %v %s", fail, err, out)
+				}
+			}
+		})
+	}
+}
+
+// No output may mean either a clean tree or a failed check. Simulate a failed
+// producer with the same stdout that an empty, successful result would have.
+func TestReleaseGatesRequireSuccessfulEmptyResults(t *testing.T) {
+	workflow := workflowRunStep(t, "../../.github/workflows/release.yml", "Release test gate")
+	_, afterTests, ok := strings.Cut(workflow, "-tags integration ./...\n")
+	if !ok {
+		t.Fatal("release gate integration boundary not found")
+	}
+	fmtCheck, _, found := strings.Cut(afterTests, "sh -n scripts/install.sh")
+	if !found {
+		t.Fatal("release gate format check boundary not found")
+	}
+	_, statusCheck, ok := strings.Cut(workflow, "git diff --exit-code\n")
+	if !ok {
+		t.Fatal("release gate status check boundary not found")
+	}
+	publish := readReleaseFile(t, "../../scripts/publish-release.sh")
+	_, stable, ok := strings.Cut(publish, "Latest changed before final promotion; refusing to overwrite it\"\n")
+	if !ok {
+		t.Fatal("stable promotion boundary not found")
+	}
+	stable, _, ok = strings.Cut(stable, "# Set this before the mutating call")
+	if !ok {
+		t.Fatal("stable promotion end not found")
+	}
+	prerelease := shellRegion(t, publish, "else\n  require_remote_tag_object\n  require_exact_signed_assets\n  require_remote_asset_digests\n", "require_latest_release_exact")
+	_, prerelease, _ = strings.Cut(prerelease, "require_remote_asset_digests\n")
+	for name, check := range map[string]string{
+		"gofmt": fmtCheck, "status": statusCheck, "stable": stable, "prerelease": prerelease,
+	} {
+		for _, status := range []string{"0", "1"} {
+			cmd := exec.Command("bash", "-c", `
+set -Eeuo pipefail
+TAG=v2.0.0
+BASELINE_HIGHEST_TAG=""
+highest_stable_release_excluding() {
+  if [[ -n "$1" ]]; then return "$STATUS"; fi
+  echo "$TAG"
+}
+gofmt() { return "$STATUS"; }
+git() { if [[ "$1" == status ]]; then return "$STATUS"; fi; }
+`+check+"\necho accepted\n")
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "STATUS=" + status}
+			if out, err := cmd.CombinedOutput(); (err == nil) != (status == "0") {
+				t.Errorf("%s status=%s: %v %s", name, status, err, out)
 			}
 		}
 	}

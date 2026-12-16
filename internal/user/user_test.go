@@ -358,6 +358,7 @@ func TestNameInUseDistinguishesConfirmedMissFromResolverFailure(t *testing.T) {
 		{"gnu missing user", `printf "id: '%s': no such user\n" "$3" >&2; exit 1`, false},
 		{"gnu musl missing user", `printf "id: '%s': no such user: Invalid argument\n" "$3" >&2; exit 1`, false},
 		{"busybox missing user", `printf "id: unknown user %s\n" "$3" >&2; exit 1`, false},
+		{"unknown exit status", `printf "id: unknown user %s\n" "$3" >&2; exit 2`, true},
 		{"different GNU errno", `printf "id: '%s': no such user: Resource temporarily unavailable\n" "$3" >&2; exit 1`, true},
 		{"NSS backend failure", `printf "id: NSS backend unavailable\n" >&2; exit 1`, true},
 		{"unclassified empty failure", `exit 2`, true},
@@ -2828,6 +2829,34 @@ func TestRemoveManagedMailRejectsSpoolRecreatedDuringDirectorySync(t *testing.T)
 	}
 	if _, err := os.Lstat(spool); err != nil {
 		t.Fatalf("recreated spool was not retained for recovery: %v", err)
+	}
+}
+
+func TestManagedHomeRecreatedDuringFinalSync(t *testing.T) {
+	for _, state := range []string{"initially absent", "initially present"} {
+		t.Run(state, func(t *testing.T) {
+			expected, home := managedHomeFixture(t, "xxvcc-u")
+			if state == "initially absent" {
+				if err := os.Remove(home); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldSync, oldMountCheck := syncRemovalDirectory, refuseMountsUnder
+			t.Cleanup(func() { syncRemovalDirectory, refuseMountsUnder = oldSync, oldMountCheck })
+			refuseMountsUnder = func(string) error { return nil }
+			syncRemovalDirectory = func(parent *os.File) error {
+				if err := os.Mkdir(home, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return parent.Sync()
+			}
+			if err := removeManagedHome(expected); err == nil || !strings.Contains(err.Error(), "reappeared") {
+				t.Fatalf("home recreation was not reported: %v", err)
+			}
+			if _, err := os.Lstat(home); err != nil {
+				t.Fatalf("replacement was removed: %v", err)
+			}
+		})
 	}
 }
 

@@ -201,9 +201,19 @@ func removeManagedHome(expected Passwd) error {
 
 var syncRemovalDirectory = func(dir *os.File) error { return dir.Sync() }
 
-func syncRemovalParent(dir *os.File, operation string) error {
+// A service may recreate the managed name while directory sync is pending.
+// Keep the account bound for a safe retry instead of deleting the replacement.
+func syncAndConfirmAbsent(dir *os.File, name, artifact, operation string) error {
 	if err := syncRemovalDirectory(dir); err != nil {
 		return &fsutil.DurabilityError{Operation: operation, Err: err}
+	}
+	var st unix.Stat_t
+	err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil {
+		return fmt.Errorf("%s %s reappeared during cleanup", artifact, filepath.Join(dir.Name(), name))
+	}
+	if !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("verify %s absence after directory sync %s: %w", artifact, filepath.Join(dir.Name(), name), err)
 	}
 	return nil
 }
@@ -301,7 +311,7 @@ func removeHomeTreeWithin(expected Passwd, budget *homeRemovalBudget) error {
 	if errors.Is(err, unix.ENOENT) {
 		// A previous attempt may have removed the root but failed to sync /home.
 		// Confirm the already-visible absence durably before account deletion.
-		return syncRemovalParent(parent, "managed home absence confirmation")
+		return syncAndConfirmAbsent(parent, expected.Name, "managed home", "managed home absence confirmation")
 	}
 	if err != nil {
 		return fmt.Errorf("inspect managed home %s: %w", expected.Home, err)
@@ -316,7 +326,7 @@ func removeHomeTreeWithin(expected Passwd, budget *homeRemovalBudget) error {
 	if err := removeHomeEntryAt(parentFD, expected.Name, expected.Home, 0, rootStat, budget); err != nil {
 		return err
 	}
-	return syncRemovalParent(parent, "managed home removal")
+	return syncAndConfirmAbsent(parent, expected.Name, "managed home", "managed home removal")
 }
 
 func removeHomeEntryAt(parentFD int, name, displayPath string, depth int, inspected unix.Stat_t, budget *homeRemovalBudget) error {

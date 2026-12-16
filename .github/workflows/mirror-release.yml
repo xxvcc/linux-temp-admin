@@ -284,7 +284,7 @@ jobs:
           if not data.endswith(b"\n") or b"\x00" in data:
               raise SystemExit("SHA256SUMS is not canonical text")
           try:
-              lines = data.decode("ascii").splitlines()
+              lines = data[:-1].decode("ascii").split("\n")
           except UnicodeDecodeError as exc:
               raise SystemExit("SHA256SUMS is not ASCII") from exc
           parsed = []
@@ -351,7 +351,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends binutils qemu-user-static
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends binutils qemu-user
           probe_dir="$(mktemp -d /tmp/linux-temp-admin-release-probe.XXXXXXXXXX)"
           chmod 0755 "$probe_dir"
           for arch in amd64 arm64; do
@@ -372,7 +372,7 @@ jobs:
             if [[ "$arch" == amd64 ]]; then
               command=("$probe_binary")
             else
-              command=(/usr/bin/qemu-aarch64-static "$probe_binary")
+              command=(/usr/bin/qemu-aarch64 "$probe_binary")
             fi
             probe_out="$probe_dir/$arch.out"
             probe_err="$probe_dir/$arch.err"

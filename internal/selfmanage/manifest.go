@@ -25,6 +25,13 @@ type ReleaseManifest struct {
 	PublishedAt string
 }
 
+// stableReleaseVersion is shared by the mirror index and the authenticated
+// candidate reached through GitHub Latest when no index is available.
+func stableReleaseVersion(version string) bool {
+	return validate.ReleaseVersion(version) && !strings.Contains(version, "-") &&
+		!strings.HasPrefix(version, "0.") && !strings.HasPrefix(version, "1.")
+}
+
 // FetchReleaseManifest downloads and strictly decodes one mirror manifest.
 // Duplicate or unknown fields are rejected, as are noncanonical versions and a
 // base URL that attempts to move downloads away from expectedRoot.
@@ -43,8 +50,13 @@ func (m *Manager) FetchReleaseManifest(manifestURL, expectedRoot string) (Releas
 	if !validate.UpgradeURL(root) {
 		return ReleaseManifest{}, fmt.Errorf("invalid compiled-in mirror root")
 	}
-	if !validate.ReleaseVersion(manifest.Version) || manifest.Tag != "v"+manifest.Version {
+	// The stable index and the receiver must select only final v2+ builds.
+	// An explicitly requested prerelease still uses the general version parser.
+	if manifest.Tag != "v"+manifest.Version {
 		return ReleaseManifest{}, fmt.Errorf("version and tag are inconsistent")
+	}
+	if !stableReleaseVersion(manifest.Version) {
+		return ReleaseManifest{}, fmt.Errorf("stable manifest must select a final v2 or later release")
 	}
 	if manifest.BaseURL != root+"/"+manifest.Tag {
 		return ReleaseManifest{}, fmt.Errorf("base URL does not match the official mirror")
@@ -60,7 +72,8 @@ func (m *Manager) FetchReleaseManifest(manifestURL, expectedRoot string) (Releas
 	// cannot make without a trusted clock reference; the version lower bound in
 	// the caller is what covers a rolled-back index.
 	if published, parseErr := time.Parse(time.RFC3339, manifest.PublishedAt); parseErr == nil {
-		if published.After(time.Now().UTC().Add(publishedAtSkewAllowance)) {
+		// Compare at UTC second precision, as in the installer and receiver.
+		if published.Truncate(time.Second).After(time.Now().UTC().Add(publishedAtSkewAllowance)) {
 			return ReleaseManifest{}, fmt.Errorf("published_at %s is in the future", manifest.PublishedAt)
 		}
 	}

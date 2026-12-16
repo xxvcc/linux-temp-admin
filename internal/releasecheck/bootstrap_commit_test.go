@@ -577,3 +577,24 @@ func TestBootstrapAndGoShareLifecycleLock(t *testing.T) {
 		})
 	}
 }
+
+func TestBootstrapLatestRequiresSignedStableVersion(t *testing.T) {
+	for _, shell := range bootstrapShells(t) {
+		for _, tc := range []struct {
+			version, pin string
+			ok           bool
+		}{
+			{"3.0.0-rc.1", "", false},
+			{"1.99.1", "", false},
+			{"10.0.0", "", true},
+			{"3.0.0-rc.1", "3.0.0-rc.1", true},
+		} {
+			f := newBootstrapFixture(t, "", tc.version, false)
+			out, err := f.command(shell, tc.pin, "0", false).CombinedOutput()
+			_, probeErr := os.Stat(f.executed)
+			if (err == nil) != tc.ok || (probeErr == nil) != tc.ok {
+				t.Errorf("%s version %q pin %q: success=%t probe=%v want=%t, %s", shell[0], tc.version, tc.pin, err == nil, probeErr, tc.ok, out)
+			}
+		}
+	}
+}

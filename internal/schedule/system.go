@@ -492,6 +492,11 @@ func atJobQueuedContext(ctx context.Context, id string) (bool, error) {
 
 func (r realSystem) RemoveAtJobsFor(command string) error {
 	selector, ok := parseAtRevokeCommand(command, "")
+	if ok && selector.kind == atRevokeCurrent {
+		// Submission verification failed. Do not touch another generation's
+		// job even if it has the same username or a recycled numeric job id.
+		return r.cleanupAmbiguousAtSubmission(command, nil)
+	}
 	if !ok || selector.kind != atRevokeLegacy {
 		return fmt.Errorf("invalid at revoke selector %q", command)
 	}

@@ -9,6 +9,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestGenerateEd25519RequiresSingleLineComment(t *testing.T) {
+	for _, comment := range []string{"first\nsecond", "first\rsecond", "first\x00second"} {
+		if _, err := GenerateEd25519(comment); err == nil {
+			t.Error("invalid comment accepted")
+		}
+	}
+}
+
 func TestGenerateEd25519(t *testing.T) {
 	kp, err := GenerateEd25519("xxvcc-a1-linux-temp-admin")
 	if err != nil {

@@ -30,6 +30,9 @@ type KeyPair struct {
 // GenerateEd25519 creates a new keypair. comment is appended to the
 // authorized_keys line (as ssh-keygen -C would).
 func GenerateEd25519(comment string) (*KeyPair, error) {
+	if strings.ContainsAny(comment, "\r\n\x00") {
+		return nil, fmt.Errorf("invalid SSH key comment")
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate ed25519 key: %w", err)
@@ -68,10 +71,10 @@ func WriteAuthorizedKeys(homeDir string, uid, gid int, authorizedKey []byte) err
 	}
 	uid64 := int64(uid)
 	gid64 := int64(gid)
-	if !filepath.IsAbs(homeDir) || filepath.Clean(homeDir) == "/" {
+	if !filepath.IsAbs(homeDir) || filepath.Clean(homeDir) != homeDir || homeDir == "/" {
 		return fmt.Errorf("home directory %s is not a safe absolute user home", homeDir)
 	}
-	homeFD, err := unix.Open(homeDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	homeFD, err := openHomeDir(homeDir)
 	if err != nil {
 		return fmt.Errorf("open home directory: %w", err)
 	}
@@ -119,10 +122,10 @@ func WriteAuthorizedKeys(homeDir string, uid, gid int, authorizedKey []byte) err
 	if err := syncSSHDirectory(sshDir); err != nil {
 		return &fsutil.DurabilityError{Operation: ".ssh metadata update", Err: err}
 	}
-	if createdSSHDir {
-		if err := syncSSHHomeDirectory(home); err != nil {
-			return &fsutil.DurabilityError{Operation: ".ssh directory creation", Err: err}
-		}
+	// An existing .ssh can be the visible result of a previous attempt
+	// whose home directory sync failed.
+	if err := syncSSHHomeDirectory(home); err != nil {
+		return &fsutil.DurabilityError{Operation: ".ssh directory creation", Err: err}
 	}
 	if beforeAuthorizedKeysWrite != nil {
 		beforeAuthorizedKeysWrite()
@@ -136,6 +139,25 @@ func WriteAuthorizedKeys(homeDir string, uid, gid int, authorizedKey []byte) err
 	return verifyPinnedDirectories(homeDir, homeFD, homeStat, sshFD, sshStat)
 }
 
+// O_NOFOLLOW only protects the last component of a pathname. Walk the
+// validated absolute path one component at a time, including on Linux 5.3.
+func openHomeDir(path string) (int, error) {
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Open("/", flags, 0)
+	if err != nil {
+		return -1, err
+	}
+	for part := range strings.SplitSeq(path[1:], "/") {
+		next, err := unix.Openat(fd, part, flags, 0)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
 // beforeAuthorizedKeysWrite is a deterministic race hook for the integration
 // test. Production leaves it nil.
 var beforeAuthorizedKeysWrite func()
@@ -146,8 +168,13 @@ var (
 )
 
 func verifyPinnedDirectories(homeDir string, homeFD int, homeStat unix.Stat_t, sshFD int, sshStat unix.Stat_t) error {
+	currentFD, err := openHomeDir(homeDir)
+	if err != nil {
+		return fmt.Errorf("reopen home directory: %w", err)
+	}
+	defer unix.Close(currentFD)
 	var currentHome unix.Stat_t
-	if err := unix.Lstat(homeDir, &currentHome); err != nil {
+	if err := unix.Fstat(currentFD, &currentHome); err != nil {
 		return fmt.Errorf("recheck home directory: %w", err)
 	}
 	if !sameInode(homeStat, currentHome) || currentHome.Mode&unix.S_IFMT != unix.S_IFDIR {

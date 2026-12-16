@@ -23,7 +23,7 @@ const procSelfExe = "/proc/self/exe"
 
 // Two maximum-length URLs plus their line terminators must fit. The parser
 // accepts a missing final newline as well.
-const maxUpgradeURLFileBytes = int64(2*2048 + 2)
+const maxUpgradeURLFileBytes = int64(2 * (2048 + 2))
 
 // readRunningBinary reads the inode this process is executing, not the mutable
 // pathname it was launched through. Executable exists only to point tests at a
@@ -64,6 +64,7 @@ func (a *App) install(args []string) int {
 	fs.SetOutput(a.Err)
 	var force bool
 	fs.BoolVar(&force, "force", false, "")
+	uniqueFlags(fs)
 	if !a.parseFlags(fs, args) {
 		return 1
 	}
@@ -151,12 +152,17 @@ func (a *App) upgradeResult(args []string) commandResult {
 	fs.BoolVar(&force, "force", false, "")
 	fs.BoolVar(&yes, "yes", false, "")
 	fs.BoolVar(&yes, "y", false, "")
+	seen := uniqueFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		a.errorf("%s", a.P.M("升级参数不合法", "invalid upgrade options"))
 		return statusResult(1)
 	}
 	if fs.NArg() != 0 {
 		a.errorf("%s", a.P.M("upgrade 不接受位置参数", "upgrade does not accept positional arguments"))
+		return statusResult(1)
+	}
+	if (seen["url"] && *urlFlag == "") || (seen["url-file"] && *urlFileFlag == "") {
+		a.errorf("%s", a.P.M("显式指定的升级来源不能为空", "an explicit upgrade source cannot be empty"))
 		return statusResult(1)
 	}
 	if *urlFlag != "" && *urlFileFlag != "" {
@@ -192,7 +198,8 @@ func (a *App) upgradeResult(args []string) commandResult {
 				a.errorf("%s: %v", a.P.M("升级 URL 不合法", "invalid upgrade URL"), err)
 				return statusResult(1)
 			}
-		} else if err := validUpgradeURL(sigURL); err != nil {
+		}
+		if err := validUpgradeURL(sigURL); err != nil {
 			a.errorf("%s: %v", a.P.M("签名 URL 不合法", "invalid signature URL"), err)
 			return statusResult(1)
 		}
@@ -202,14 +209,18 @@ func (a *App) upgradeResult(args []string) commandResult {
 		if customURL {
 			displayBinURL := selfmanage.RedactedURL(binURL)
 			displaySigURL := selfmanage.RedactedURL(sigURL)
-			a.printf("%s\n  %s\n  %s", a.P.M("将下载并验签后升级：", "will download, verify, and upgrade from:"), displayBinURL, displaySigURL)
+			a.printf("%s\n  %s\n  %s", a.P.M("将下载并验签，常规升级只安装新版：", "download and verify from these sources (routine upgrades install newer versions only):"), displayBinURL, displaySigURL)
 		} else {
 			a.printf("%s\n  %s\n  %s", a.P.M(
 				"将优先从官方镜像下载并验签，传输失败时回退 GitHub：",
 				"will download and verify from the official mirror, with GitHub as a transport fallback:"),
 				config.ReleaseMirrorBaseURL, config.GitHubReleaseRoot)
 		}
-		if a.prompt(a.P.M("确认请输入 YES: ", "type YES to confirm: ")) != "YES" {
+		question := a.P.M("同意下载并升级到新版请输入 YES: ", "type YES to download and install a newer version: ")
+		if force {
+			question = a.P.M("同意下载和验签请输入 YES，安装前会再次确认: ", "type YES to download and verify. Installation requires separate confirmation: ")
+		}
+		if a.prompt(question) != "YES" {
 			a.warnf("%s", a.P.M("已取消", "cancelled"))
 			return statusResult(0)
 		}
@@ -219,22 +230,31 @@ func (a *App) upgradeResult(args []string) commandResult {
 	if customURL {
 		candidate, err = a.Selfmanage.PrepareUpgrade(binURL, sigURL)
 	} else {
-		candidate, err = a.prepareOfficialUpgrade(force)
+		candidate, err = a.prepareOfficialUpgrade()
 	}
 	if err != nil {
 		a.errorf("%s: %v", a.P.M("升级失败", "upgrade failed"), err)
 		a.audit("upgrade", "", "fail", "upgrade preparation failed before replacement: "+err.Error(), nil)
 		return statusResult(1)
 	}
+	var previous string
+	if force {
+		// Downloads, version preview and interactive input are outside the
+		// lifecycle lock. Recheck the displayed baseline at commit time.
+		previous = a.Selfmanage.ForcedUpgradeBaseline()
+		if !a.confirmForcedUpgrade(previous, candidate.Version(), yes) {
+			return statusResult(0)
+		}
+	}
 	result := commandResult{}
 	result.status = a.withLifecycleLock(func() int {
-		result = a.upgradePreparedLocked(candidate, force)
+		result = a.upgradePreparedLocked(candidate, force, previous)
 		return result.status
 	})
 	return result
 }
 
-func (a *App) prepareOfficialUpgrade(force bool) (*selfmanage.UpgradeCandidate, error) {
+func (a *App) prepareOfficialUpgrade() (*selfmanage.UpgradeCandidate, error) {
 	asset := config.BinaryAssetPrefix + runtime.GOARCH
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		return nil, fmt.Errorf("official releases do not support architecture %s", runtime.GOARCH)
@@ -250,28 +270,6 @@ func (a *App) prepareOfficialUpgrade(force bool) (*selfmanage.UpgradeCandidate, 
 			"official mirror index transfer failed; falling back to GitHub."))
 		return a.Selfmanage.PrepareReleaseUpgrade(
 			config.GitHubLatestReleaseBaseURL, asset, "")
-	}
-	// The mirror's manifest is the sole version selector on this path, and nothing
-	// downstream distinguishes "you already have the newest" from "the mirror is
-	// offering something older than what you run". Both surfaced as a silent
-	// already-up-to-date exit, which is the wrong report for a stale, rolled-back
-	// or hostile index — the one case an operator would want to see. Say it, and
-	// leave a record: the upgrade itself still declines, as it did before.
-	if installed, verErr := a.Selfmanage.InstalledVersion(); verErr == nil && version.Greater(installed, manifest.Version) {
-		// Report the outcome this run will actually have. Saying "nothing was
-		// upgraded" and auditing a skip before the decision meant a --force
-		// downgrade proceeded anyway and was reported as an upgrade in the same run.
-		if force {
-			a.warnf("%s", a.P.M(
-				"官方镜像索引提供的版本 "+manifest.Version+" 低于当前安装的 "+installed+"；--force 将执行降级 "+installed+" → "+manifest.Version+"。索引可能陈旧、被回滚或被篡改，请先核实。",
-				"the official mirror index offers "+manifest.Version+", which is older than the installed "+installed+"; --force will downgrade "+installed+" -> "+manifest.Version+". The index may be stale, rolled back or tampered with; verify it first."))
-			a.audit("upgrade", "", "warn", "forced downgrade from "+installed+" to mirror manifest "+manifest.Version, nil)
-		} else {
-			a.warnf("%s", a.P.M(
-				"官方镜像索引提供的版本 "+manifest.Version+" 低于当前安装的 "+installed+"；未升级。索引可能陈旧、被回滚或被篡改，请核实后再重试。",
-				"the official mirror index offers "+manifest.Version+", which is older than the installed "+installed+"; nothing was upgraded. The index may be stale, rolled back or tampered with; verify it before retrying."))
-			a.audit("upgrade", "", "skip", "mirror manifest offered "+manifest.Version+" below installed "+installed, nil)
-		}
 	}
 	candidate, err := a.Selfmanage.PrepareMirrorReleaseUpgrade(manifest.BaseURL, asset, manifest.Version)
 	if err == nil {
@@ -382,8 +380,30 @@ func detachedSignatureURL(binaryURL string) (string, error) {
 	return u.String(), nil
 }
 
-func (a *App) upgradePreparedLocked(candidate *selfmanage.UpgradeCandidate, force bool) commandResult {
-	upgrade, err := a.Selfmanage.ApplyUpgrade(candidate, force)
+func (a *App) confirmForcedUpgrade(previous, next string, yes bool) bool {
+	switch {
+	case next == "" || previous == "unknown":
+		a.warnf("%s", a.P.M("版本信息不完整，强制安装可能导致降级。请先独立核实文件。", "version information is incomplete. Forced installation may downgrade the command. Verify the files independently first."))
+	case version.Greater(previous, next):
+		a.warnf(a.P.M("--force 将降级 %s → %s。请先核实候选版本。", "--force will downgrade %s -> %s. Verify the candidate version first."), previous, next)
+	case !yes:
+		a.info(a.P.M("将强制安装 "+next, "will force-install "+next))
+	}
+	if !yes && a.prompt(a.P.M("确认强制安装请输入 YES: ", "type YES to confirm forced installation: ")) != "YES" {
+		a.warnf("%s", a.P.M("已取消", "cancelled"))
+		return false
+	}
+	return true
+}
+
+func (a *App) upgradePreparedLocked(candidate *selfmanage.UpgradeCandidate, force bool, previous string) commandResult {
+	var upgrade selfmanage.UpgradeResult
+	var err error
+	if force {
+		upgrade, err = a.Selfmanage.ApplyConfirmedUpgrade(candidate, previous)
+	} else {
+		upgrade, err = a.Selfmanage.ApplyUpgrade(candidate, false)
+	}
 	if err != nil {
 		if upgrade.Replaced {
 			a.errorf("%s: %v", a.P.M("命令已替换，但无法确认升级已持久化", "the command was replaced, but the upgrade's durability is unknown"), err)
@@ -395,14 +415,21 @@ func (a *App) upgradePreparedLocked(candidate *selfmanage.UpgradeCandidate, forc
 		return commandResult{status: 1, applied: upgrade.Replaced}
 	}
 	if !upgrade.Replaced {
-		return a.reportNoopUpgrade(a.Selfmanage.InstalledVersion)
+		return a.reportNoopUpgrade(candidate.Version(), a.Selfmanage.InstalledVersion)
 	}
 	a.audit("upgrade", "", "ok", versionTransition(upgrade.PreviousVersion, upgrade.Version), nil)
-	a.success(a.P.M("已升级到 "+upgrade.Version, "upgraded to "+upgrade.Version))
+	switch {
+	case version.Greater(upgrade.PreviousVersion, upgrade.Version):
+		a.success(a.P.M("已降级到 "+upgrade.Version, "downgraded to "+upgrade.Version))
+	case upgrade.PreviousVersion == upgrade.Version:
+		a.success(a.P.M("已重新安装 "+upgrade.Version, "reinstalled "+upgrade.Version))
+	default:
+		a.success(a.P.M("已升级到 "+upgrade.Version, "upgraded to "+upgrade.Version))
+	}
 	return commandResult{applied: true}
 }
 
-func (a *App) reportNoopUpgrade(installedVersion func() (string, error)) commandResult {
+func (a *App) reportNoopUpgrade(candidate string, installedVersion func() (string, error)) commandResult {
 	current, err := installedVersion()
 	if err != nil {
 		a.errorf("%s: %v", a.P.M(
@@ -412,7 +439,12 @@ func (a *App) reportNoopUpgrade(installedVersion func() (string, error)) command
 			"upgrade candidate was not applied; installed version recheck failed: "+err.Error(), nil)
 		return statusResult(1)
 	}
-	a.success(a.P.M("已是最新版本："+current, "already up to date: "+current))
+	if version.Greater(current, candidate) {
+		a.warnf(a.P.M("候选版本 %s 低于已安装的 %s，未升级。请核对下载源。", "candidate %s is older than installed %s. Skipped downgrade. Check the download source."), candidate, current)
+		a.audit("upgrade", "", "skip", "refused downgrade "+versionTransition(current, candidate), nil)
+	} else {
+		a.success(a.P.M("已安装相同版本："+current, "already installed: "+current))
+	}
 	return statusResult(0)
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xxvcc/linux-temp-admin/internal/executil"
+	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
 )
 
 func writeSudoersCommand(t *testing.T, dir, name, body string) {
@@ -340,6 +341,14 @@ func TestRemoveUsesInjectedRemoveFile(t *testing.T) {
 	}
 	if removed != m.FilePath("xxvcc-a1") {
 		t.Fatalf("removed path = %q, want %q", removed, m.FilePath("xxvcc-a1"))
+	}
+}
+
+func TestRemovePreservesDirectorySyncError(t *testing.T) {
+	committed := &fsutil.DurabilityError{Operation: "unlink", Err: os.ErrNotExist}
+	m := &Manager{Dir: t.TempDir(), RemoveFile: func(string) error { return committed }}
+	if err := m.Remove("xxvcc-a1"); !errors.Is(err, committed) {
+		t.Fatalf("unconfirmed directory sync treated as absence: %v", err)
 	}
 }
 
