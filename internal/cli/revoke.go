@@ -16,9 +16,8 @@ import (
 	"github.com/xxvcc/linux-temp-admin/internal/validate"
 )
 
-// errQuarantineLoginStillOpen marks a quarantine attempt that failed at its very
-// first step, disabling the login. The caller must not then report the account as
-// disabled.
+// A failed login operation or identity recheck cannot prove the intended
+// account is disabled.
 var errQuarantineLoginStillOpen = errors.New("could not disable the login")
 
 var errPersistentQuarantineUnavailable = errors.New("persistent identity quarantine unavailable")
@@ -144,16 +143,23 @@ func (a *App) parseRevokeArgs(args []string) (revokeOptions, bool) {
 	var opts revokeOptions
 	fs.StringVar(&opts.username, "user", "", "")
 	fs.StringVar(&opts.confirmForce, "confirm-force", "", "")
-	fs.IntVar(&opts.expectedUID, "expected-uid", 0, "")
+	decimalIntFlag(fs, &opts.expectedUID, "expected-uid")
 	fs.StringVar(&opts.generation, "generation", "", "")
 	fs.BoolVar(&opts.yes, "yes", false, "")
 	fs.BoolVar(&opts.yes, "y", false, "")
 	fs.BoolVar(&opts.force, "force", false, "")
-	if err := fs.Parse(args); err != nil {
+	seen := uniqueFlags(fs)
+	if !a.parseFlags(fs, args) {
 		return revokeOptions{}, false
 	}
-	if fs.NArg() > 0 {
-		a.errorf("%s %v", a.P.M("未知参数：", "unexpected arguments:"), fs.Args())
+	if seen["user"] && !validate.Username(opts.username) {
+		a.errorf("%s", a.P.M("用户名不合法，拒绝删除："+opts.username, "invalid username; refusing deletion: "+opts.username))
+		return revokeOptions{}, false
+	}
+	// A malformed scheduled invocation must never become a name-only revoke.
+	if (seen["expected-uid"] || seen["generation"]) &&
+		(!validate.AccountID(opts.expectedUID) || !validate.Generation(opts.generation)) {
+		a.errorf("%s", a.P.M("自动撤销身份参数不完整或不合法", "invalid or incomplete auto-revoke identity"))
 		return revokeOptions{}, false
 	}
 	return opts, true
@@ -232,6 +238,7 @@ func (tx *revokeTransaction) loadRegistryAndAuthorizeIntent() revokePhaseResult 
 	rec, registered, err := a.Registry.Lookup(username)
 	if err != nil {
 		a.errorf("%s: %v", a.P.M("读取注册表失败，拒绝继续", "reading registry failed; refusing to continue"), err)
+		a.audit("account.delete", username, "fail", "registry unavailable during identity verification", nil)
 		return finishRevoke(1)
 	}
 	tx.rec, tx.registered = rec, registered
@@ -331,10 +338,12 @@ func (tx *revokeTransaction) cleanupAbsentAccount() int {
 		a.errorf("%s: %v", a.P.M(
 			"账号虽已不存在，但账号数据库、邮件、授权或任务清理尚未全部完成；保留登记供重试",
 			"the account is absent, but account-database, mail, grant, or schedule cleanup is incomplete; keeping the registry record for retry"), cleanupErr)
+		a.audit("account.cleanup", username, "partial", "account absent; artifacts or schedule unresolved", nil)
 		return 1
 	}
 	if err := a.releaseRegistryAfterCleanup(username); err != nil {
 		a.errorf("%s: %v", a.P.M("清理登记失败", "registry cleanup failed"), err)
+		a.audit("account.cleanup", username, "partial", "account absent; registry cleanup failed", nil)
 		return 1
 	}
 	a.audit("account.cleanup", username, "ok", "user absent; cleaned registry/sudoers/sshd/schedule", nil)
@@ -407,7 +416,14 @@ func (tx *revokeTransaction) authorizeRecovery() revokePhaseResult {
 	// marker/Home/UID/GID shape match. The deletion transition below then strips the
 	// generation and persists only a UID recovery witness before artifact cleanup.
 	pendingRecovery := registered && rec.Pending && pendingRecoveryAuthorized(opts, stdinTTY) &&
-		pendingCreationRecordMatchesPasswd(rec, pw)
+		(pendingCreationRecordMatchesPasswd(rec, pw) || interruptedPromotionMatches(rec, pw))
+	if pendingRecovery && interruptedPromotionMatches(rec, pw) {
+		if err := a.verifyPromotionRollback(rec, pw); err != nil {
+			a.errorf("%s: %v", a.P.M("无法核实标记转换中断的账号或私有组，已保留登记", "cannot verify interrupted promotion or private group; registry retained"), err)
+			a.audit("account.delete", username, "fail", "interrupted promotion identity or group verification failed", nil)
+			return finishRevoke(1)
+		}
+	}
 	tx.pendingRecovery = pendingRecovery
 	if registered && rec.Pending && !rec.DeletionStarted && !pendingRecovery {
 		grantCleanupErr := errors.Join(a.removeSudoGrant(username), a.removeSSHDException(username))
@@ -517,29 +533,34 @@ func (tx *revokeTransaction) honorExistingQuarantine() revokePhaseResult {
 		deadline, parseErr := time.Parse(time.RFC3339, rec.QuarantineUntil)
 		if parseErr != nil {
 			a.errorf("%s: %v", a.P.M("隔离删除截止时间损坏，拒绝继续", "quarantine deletion deadline is corrupt; refusing to continue"), parseErr)
+			a.audit("account.quarantine", username, "fail", "invalid quarantine deadline", nil)
 			return finishRevoke(1)
 		}
 		if a.Now().Before(deadline) && !opts.synchronousFinalization {
 			// An old expiry task may race the new quarantine finalizer. Reassert the
 			// access gates, but never release the name or UID before the durable deadline.
-			err := errors.Join(a.removeSudoGrant(username), a.removeSSHDException(username), a.Users.DisableLogin(username))
-			if err != nil {
-				a.errorf("%s: %v", a.P.M("账号处于身份隔离期，但无法重新确认全部访问门已关闭", "the account is quarantined, but not every access gate could be reconfirmed closed"), err)
-				return finishRevoke(1)
-			}
-			// Bind the disable to the identity this transaction captured, the same
-			// check beginIdentityQuarantine makes immediately after its own
-			// DisableLogin. Removing the two grants by name is safe against any
-			// target because those files are this tool's own, but DisableLogin
-			// mutates the account itself: an out-of-band replacement created between
-			// loadAccount and here would be disabled and then reported as a
-			// successfully re-gated quarantine, which is exactly the
-			// "disable one generation, signal another" mistake this file refuses
-			// elsewhere.
+			grantErr := errors.Join(a.removeSudoGrant(username), a.removeSSHDException(username))
+			// Grant removal may reload sshd. Re-read passwd immediately before
+			// the name-scoped login operation, then verify again afterwards.
 			if err := a.revokeAccountStillMatches(username, tx.pw); err != nil {
-				a.errorf("%s: %v", a.P.M("隔离期内的账号身份已改变，无法确认关闭的是同一个账号", "the quarantined account's identity changed; cannot confirm the gates were closed on the same account"), err)
+				a.errorf("%s: %v", a.P.M("隔离期内的账号身份已改变，拒绝禁用登录", "the quarantined account's identity changed before login disable"), errors.Join(err, grantErr))
+				a.audit("account.quarantine", username, "fail", "identity changed before renewing login lock", nil)
 				return finishRevoke(1)
 			}
+			disableErr := a.Users.DisableLogin(username)
+			if err := a.revokeAccountStillMatches(username, tx.pw); err != nil {
+				a.errorf("%s: %v", a.P.M("隔离期内的账号身份已改变，无法确认关闭的是同一个账号", "the quarantined account's identity changed; cannot confirm the gates were closed on the same account"), errors.Join(err, grantErr, disableErr))
+				a.audit("account.quarantine", username, "fail", "identity changed after renewing login lock", nil)
+				return finishRevoke(1)
+			}
+			if err := errors.Join(grantErr, disableErr); err != nil {
+				a.errorf("%s: %v", a.P.M("账号处于身份隔离期，但无法重新确认全部访问门已关闭", "the account is quarantined, but not every access gate could be reconfirmed closed"), err)
+				a.audit("account.quarantine", username, "fail", "could not reassert quarantine", map[string]string{
+					"grants_removed": ynStr(grantErr == nil), "login_disabled": ynStr(disableErr == nil),
+				})
+				return finishRevoke(1)
+			}
+			a.audit("account.quarantine", username, "skip", "access gates reasserted; deletion deferred until quarantine deadline", map[string]string{"until": rec.QuarantineUntil})
 			a.info(a.P.M("账号访问已撤销，用户名和 UID 隔离保留至：", "account access is revoked; name and UID remain quarantined until: ") + expiry.Display(deadline))
 			return finishRevoke(0)
 		}
@@ -563,7 +584,9 @@ func (tx *revokeTransaction) revalidateAndPrepareDeletion() revokePhaseResult {
 	// edits to user-changeable GECOS/shell fields only while their trailing
 	// generation witness and stable numeric/Home identity remain exact.
 	current, stillExists, identityErr := a.lookupUser(username)
-	if identityErr != nil || !stillExists || !user.SameAccountIdentity(pw, current) {
+	// Pending recovery requires the complete snapshot that was authorized,
+	// even if the managed fifth-field marker is already in place.
+	if identityErr != nil || !stillExists || !user.SameAccountIdentity(pw, current) || (pendingRecovery && pw != current) {
 		if identityErr == nil {
 			identityErr = fmt.Errorf("account identity changed during revoke")
 		}
@@ -620,20 +643,16 @@ func (tx *revokeTransaction) revalidateAndPrepareDeletion() revokePhaseResult {
 	// does not have to wait. Legacy/pending recovery and hosts without reliable
 	// systemd retain the synchronous fail-closed path below.
 	if registered && rec.IdentityBound && !rec.DeletionStarted && (!rec.Pending || pendingRecovery) &&
+		!interruptedPromotionMatches(rec, pw) &&
 		(opts.manualInvocation || opts.generation != "") {
 		started, quarantineErr := a.beginIdentityQuarantine(rec, pw)
 		if started {
 			if quarantineErr != nil {
 				a.warnf("%s: %v", a.P.M("身份隔离已建立，但持久化交接或旧自动删除任务清理未完整确认", "identity quarantine is active, but its durable handoff or cleanup of the old auto-delete task was not fully confirmed"), quarantineErr)
 			}
-			a.audit("account.quarantine", username, "ok", "access revoked; identity held for asynchronous deletion", nil)
 			return finishRevoke(0)
 		}
 		if quarantineErr != nil && !errors.Is(quarantineErr, errPersistentQuarantineUnavailable) {
-			// Do not claim the account is disabled when disabling it is what failed:
-			// beginIdentityQuarantine calls DisableLogin before anything else, so that
-			// error arrives here too, and telling the operator the door is shut when
-			// it may still be open is the one thing this message must never do.
 			if errors.Is(quarantineErr, errQuarantineLoginStillOpen) {
 				a.errorf("%s: %v", a.P.M("无法禁用登录，因此无法建立身份隔离；账号保留且可能仍可登录，请立即人工处理",
 					"could not disable the login, so no identity quarantine was established; the account is retained and may still be reachable; inspect immediately"), quarantineErr)
@@ -671,6 +690,7 @@ func (tx *revokeTransaction) deleteAndFinalize() revokePhaseResult {
 		deadline, parseErr := time.Parse(time.RFC3339, rec.QuarantineUntil)
 		if parseErr != nil {
 			a.errorf("%s: %v", a.P.M("隔离删除截止时间损坏，拒绝继续", "quarantine deletion deadline is corrupt; refusing to continue"), parseErr)
+			a.audit("account.quarantine", username, "fail", "invalid quarantine deadline during finalization", nil)
 			return finishRevoke(1)
 		}
 		if !a.Now().Before(deadline) {
@@ -710,10 +730,12 @@ func (tx *revokeTransaction) deleteAndFinalize() revokePhaseResult {
 	// Only now that the account is provably gone is the fallback safe to remove.
 	if err := a.cancelAccountSchedules(username, rec); err != nil {
 		a.errorf("%s: %v", a.P.M("用户已删除，但自动删除任务清理失败；保留登记", "user deleted, but schedule cleanup failed; keeping the registry record"), err)
+		a.audit("account.delete", username, "partial", "user deleted; schedule cleanup failed", nil)
 		return finishRevoke(1)
 	}
 	if err := a.releaseRegistryAfterCleanup(username); err != nil {
 		a.errorf("%s: %v", a.P.M("用户已删除，但清理登记失败", "user deleted, but registry cleanup failed"), err)
+		a.audit("account.delete", username, "partial", "user deleted; registry cleanup failed", nil)
 		return finishRevoke(1)
 	}
 	a.audit("account.delete", username, "ok", "", map[string]string{"force": ynStr(opts.force), "registered": ynStr(registered)})
@@ -783,7 +805,23 @@ func quarantineDeadline(now time.Time) time.Time {
 // separate finalizer, and only then commits the quarantine row. The finalizer
 // namespace can coexist with a currently-running expiry service, closing the
 // schedule handoff crash window.
-func (a *App) beginIdentityQuarantine(rec registry.Record, expected user.Passwd) (bool, error) {
+func (a *App) beginIdentityQuarantine(rec registry.Record, expected user.Passwd) (started bool, resultErr error) {
+	// Record stage names and booleans only. External helpers can include
+	// arbitrary sensitive material in their diagnostics.
+	stage := "systemd unavailable"
+	fields := map[string]string{}
+	defer func() {
+		result := "fail"
+		switch {
+		case started && resultErr == nil:
+			result, stage = "ok", "identity held for asynchronous deletion"
+		case started:
+			result, stage = "partial", "quarantine active; handoff or expiry cleanup unconfirmed"
+		case errors.Is(resultErr, errPersistentQuarantineUnavailable):
+			result = "skip"
+		}
+		a.audit("account.quarantine", rec.User, result, stage, fields)
+	}()
 	if a.Scheduler == nil || a.Scheduler.Sys == nil || !a.Scheduler.Sys.HasSystemctl() {
 		return false, errPersistentQuarantineUnavailable
 	}
@@ -792,6 +830,7 @@ func (a *App) beginIdentityQuarantine(rec registry.Record, expected user.Passwd)
 	// release that cannot read the v5 quarantine row. Establish the same stable
 	// command guarantee used before invite schedules auto-revoke; if it cannot be
 	// proved, retain the foreground synchronous deletion path below.
+	stage = "finalizer command unavailable"
 	ensureCommand := a.ensureStableInstalled
 	if a.EnsureScheduledCommand != nil {
 		ensureCommand = a.EnsureScheduledCommand
@@ -799,20 +838,30 @@ func (a *App) beginIdentityQuarantine(rec registry.Record, expected user.Passwd)
 	if err := ensureCommand(); err != nil {
 		return false, fmt.Errorf("%w: finalizer command is unavailable: %v", errPersistentQuarantineUnavailable, err)
 	}
-	if err := a.Users.DisableLogin(rec.User); err != nil {
+	stage = "identity changed before login disable"
+	if err := a.revokeAccountStillMatches(rec.User, expected); err != nil {
 		return false, fmt.Errorf("%w: %v", errQuarantineLoginStillOpen, err)
 	}
+	disableErr := a.Users.DisableLogin(rec.User)
+	stage = "identity changed after login disable"
 	if err := a.revokeAccountStillMatches(rec.User, expected); err != nil {
-		return false, err
+		return false, fmt.Errorf("%w: %v", errQuarantineLoginStillOpen, errors.Join(err, disableErr))
 	}
+	if disableErr != nil {
+		stage = "login disable failed"
+		return false, fmt.Errorf("%w: %v", errQuarantineLoginStillOpen, disableErr)
+	}
+	stage = "immediate account cleanup failed"
 	if err := a.quiesceScheduledAccountImmediateForRevoke(rec.User, expected); err != nil {
 		return false, err
 	}
+	stage = "finalizer schedule unavailable"
 	deadline := quarantineDeadline(a.Now())
 	unit, err := a.Scheduler.ScheduleQuarantine(rec.User, expected.UID, rec.Generation, deadline)
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", errPersistentQuarantineUnavailable, err)
 	}
+	stage = "quarantine registry commit failed"
 	beginQuarantine := a.Registry.BeginQuarantine
 	if a.BeginQuarantine != nil {
 		beginQuarantine = a.BeginQuarantine
@@ -829,6 +878,7 @@ func (a *App) beginIdentityQuarantine(rec registry.Record, expected user.Passwd)
 		// Prove the complete expected row before treating the handoff as active. If
 		// the proof itself fails, preserve both the timer and registry evidence and
 		// fail closed for operator recovery.
+		stage = "quarantine registry readback failed"
 		if verifyErr := a.verifyCommittedQuarantine(rec, expected.UID, deadline, unit); verifyErr != nil {
 			return false, errors.Join(err, fmt.Errorf("verify visible quarantine registry state: %w", verifyErr))
 		}
@@ -838,6 +888,9 @@ func (a *App) beginIdentityQuarantine(rec registry.Record, expected user.Passwd)
 	// expiry task is non-fatal: an early duplicate invocation observes the deadline
 	// and exits without releasing the identity.
 	cleanupErr := a.Scheduler.CancelAuto(rec.User, rec.AutoUnit)
+	fields["registry_durable"] = ynStr(handoffErr == nil)
+	fields["expiry_cleanup_confirmed"] = ynStr(cleanupErr == nil)
+	fields["until"] = deadline.Format(time.RFC3339)
 	a.success(a.P.M(
 		"访问已撤销；账号身份隔离至 "+expiry.Display(deadline)+"，届时自动完成删除。",
 		"access revoked; account identity is quarantined until "+expiry.Display(deadline)+" and will then be deleted automatically."))
@@ -1021,6 +1074,32 @@ func pendingCreationRecordMatchesPasswd(rec registry.Record, pw user.Passwd) boo
 	return deletionRecordMatchesPasswd(check, pw)
 }
 
+// interruptedPromotionMatches recognizes the one crash window between the
+// passwd and registry commits. This predicate is only used for invite rollback
+// and direct interactive recovery. No first-field or pre-sequence fallback is
+// permitted, and a scheduled task can never authorize this transition.
+func interruptedPromotionMatches(rec registry.Record, pw user.Passwd) bool {
+	if !rec.Pending || rec.DeletionStarted || !rec.SequentialID || rec.AutoUnit != "" || rec.UID < 1000 {
+		return false
+	}
+	marker, err := user.ManagedGECOSForGeneration(rec.Generation)
+	if err != nil || pw.GECOS != marker {
+		return false
+	}
+	rec.Pending = false
+	return deletionRecordMatchesPasswd(rec, pw)
+}
+
+func (a *App) verifyPromotionRollback(rec registry.Record, pw user.Passwd) error {
+	if a.Users == nil || !interruptedPromotionMatches(rec, pw) {
+		return fmt.Errorf("invalid interrupted promotion identity")
+	}
+	if err := a.Users.VerifyPromotionGroup(pw); err != nil {
+		return err
+	}
+	return a.accountStillMatches(rec.User, pw)
+}
+
 // persistDeletionStarted writes the mandatory pre-artifact-cleanup witness.
 // Completed generation-bound accounts retain that exact generation; legacy,
 // unregistered, and pending rollback paths deliberately receive only a UID
@@ -1050,6 +1129,12 @@ func (a *App) persistDeletionStarted(rec registry.Record, registered bool, expec
 			current.DeletionStarted != rec.DeletionStarted || current.SequentialID != rec.SequentialID ||
 			current.QuarantineUntil != rec.QuarantineUntil || current.QuarantineUnit != rec.QuarantineUnit {
 			return fmt.Errorf("registry identity changed before deletion")
+		}
+		if interruptedPromotionMatches(current, expected) {
+			if err := a.verifyPromotionRollback(current, expected); err != nil {
+				return fmt.Errorf("verify interrupted promotion: %w", err)
+			}
+			return a.Registry.BeginPromotionRollback(current)
 		}
 		if current.IdentityBound {
 			check := current
@@ -1091,6 +1176,11 @@ func (a *App) releaseRegistryAfterCleanup(username string) error {
 	}
 	if !found {
 		return nil
+	}
+	if rec.IdentityBound && !rec.Pending {
+		if err := a.Registry.ClearDeliveryAfterRevoke(rec); err != nil {
+			return err
+		}
 	}
 	if rec.DeletionStarted {
 		return a.Registry.FinishDeletionRecovery(rec.User, rec.UID, rec.Generation)

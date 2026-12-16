@@ -15,6 +15,11 @@ func (a *App) invite(args []string) int {
 	if !a.requireRoot() {
 		return 1
 	}
+	restoreStreams := a.boundInviteStreams()
+	defer restoreStreams()
+	if !a.inviteStreamsReady() {
+		return 1
+	}
 	opts, ok := a.parseInviteOptions(args)
 	if !ok {
 		return 1
@@ -65,12 +70,9 @@ func (a *App) invite(args []string) int {
 	}
 
 	if grantSudo == "ask" {
-		// This tool exists to create admin accounts, so an interactive invite grants
-		// sudo by default without asking — the pre-create summary still shows
-		// "Sudo: yes" and can be declined, and `--no-sudo` makes a plain account. A
-		// non-interactive run (--yes) is left as a plain account unless --sudo is
-		// passed explicitly, which keeps the --confirm-sudo gate and scripts intact.
-		if opts.yes {
+		// Only a terminal operator reviewing the summary may default to sudo.
+		// A piped YES is not independent confirmation of a privileged username.
+		if opts.yes || !a.StdinIsTTY() {
 			grantSudo = "no"
 		} else {
 			grantSudo = "yes"
@@ -96,7 +98,7 @@ func (a *App) invite(args []string) int {
 		if !wantAuto {
 			lifetime = a.P.M("永久", "permanent")
 		}
-		a.printf("\n%s\n  user=%s host=%s port=%d %s sudo=%s auto-delete=%s\n  login=%s\n",
+		a.printf("\n%s\n  user=%s host=%s port=%d %s managed-sudo=%s auto-delete=%s\n  login=%s\n",
 			a.P.M("即将创建一次性临时账号：", "About to create a one-time temporary account:"),
 			username, host, port, lifetime, a.choiceDisplay(grantSudo), a.choiceDisplay(ynStr(wantAuto)), a.loginSummary(plan, username))
 		if len(depPkgs) > 0 {
@@ -108,6 +110,15 @@ func (a *App) invite(args []string) int {
 		}
 	}
 
+	if !a.inviteStreamsReady() {
+		return 1
+	}
+	if wantAuto || plan.fixSSHD {
+		if err := a.preflightDevelopmentCommand(); err != nil {
+			a.errorf("%v", err)
+			return 1
+		}
+	}
 	// Dependency packages are host prerequisites, not lifecycle state; install
 	// them before taking the account lock so a package manager cannot delay an
 	// already-due scheduled revoke. The account transaction starts below. Keep the
@@ -290,15 +301,11 @@ type invitePlan struct {
 	generatedUsername bool
 }
 
-func triState(yes, no bool) string {
-	switch {
-	case no:
-		return "no"
-	case yes:
-		return "yes"
-	default:
+func triState(set, value bool) string {
+	if !set {
 		return "ask"
 	}
+	return ynStr(value)
 }
 
 func yesish(s string) bool { return strings.EqualFold(s, "y") || strings.EqualFold(s, "yes") }

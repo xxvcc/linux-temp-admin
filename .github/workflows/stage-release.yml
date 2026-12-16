@@ -109,8 +109,8 @@ jobs:
             [[ -f "$asset" && ! -L "$asset" && -s "$asset" && "$(wc -c < "$asset")" -le 67108864 ]] \
               || { echo "release binary is empty, special, or exceeds the 64 MiB client limit: $asset" >&2; exit 1; }
           done
-          [[ "$(awk 'NF {print $2}' dist/SHA256SUMS)" == $'linux-temp-admin-linux-amd64\nlinux-temp-admin-linux-arm64' ]]
-          ( cd dist && sha256sum -c --strict SHA256SUMS )
+          ( cd dist && sha256sum linux-temp-admin-linux-amd64 linux-temp-admin-linux-arm64 | cmp - SHA256SUMS ) \
+            || { echo "draft SHA256SUMS is noncanonical or does not match both binaries" >&2; exit 1; }
 
       - name: Create a new unsigned DRAFT release
         env:

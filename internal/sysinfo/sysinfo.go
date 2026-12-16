@@ -251,10 +251,20 @@ func sshPortFromSshdT() (int, error) {
 			return 0, fmt.Errorf("sshd listens on %d different ports; pass an explicit port", len(ports))
 		}
 	}
+	// Only use a bare Port when no listener data was supplied. A partial
+	// listener set or competing Port values require an explicit choice.
+	if cfg.Has("listenaddress") {
+		return 0, fmt.Errorf("sshd -T returned an unreadable listener address")
+	}
 	raw := cfg.First("port")
 	p, err := strconv.Atoi(raw)
 	if err != nil || p < 1 || p > 65535 {
 		return 0, fmt.Errorf("sshd -T returned invalid port %q", raw)
+	}
+	for _, extra := range cfg.Values("port")[1:] {
+		if n, err := strconv.Atoi(extra); err != nil || n != p {
+			return 0, fmt.Errorf("sshd -T returned ambiguous port values; pass an explicit port")
+		}
 	}
 	return p, nil
 }
@@ -350,12 +360,10 @@ func sshPortFromConfig(path string) (int, bool, error) {
 		if err != nil || p < 1 || p > 65535 {
 			return 0, false, fmt.Errorf("sshd config %s contains invalid Port value %q", path, args[0])
 		}
-		if !found {
-			// First Port wins: sshd listens on every Port directive, and
-			// sshPortFromSshdT returns the first, so the config fallback matches it
-			// for a consistent hint (rather than the bash awk's last-wins).
-			port, found = p, true
+		if found && p != port {
+			return 0, false, fmt.Errorf("sshd config %s specifies multiple different ports; pass an explicit port", path)
 		}
+		port, found = p, true
 	}
 	if err := sc.Err(); err != nil {
 		return 0, false, fmt.Errorf("scan sshd config %s: %w", path, err)

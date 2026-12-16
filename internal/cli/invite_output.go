@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"fmt"
+
 	"github.com/xxvcc/linux-temp-admin/internal/sshkey"
 )
 
@@ -77,7 +78,7 @@ func (a *App) printInvite(b inviteBundle) error {
 	// Reserve the whole render up front. clear() below can only zero the buffer's
 	// CURRENT backing array, and every write past capacity makes bytes.Buffer
 	// allocate a new array, copy into it, and orphan the old one. Writes continue
-	// after the private-key heredoc — the security note always, the sshd and
+	// after the private-key block — the security note always, the sshd and
 	// permanent-account notes sometimes — so without this the orphaned array still
 	// holds the complete one-time PEM, unreachable and unclearable, for the rest of
 	// the process's life. In menu mode that is until the operator quits, across
@@ -94,11 +95,8 @@ func (a *App) printInvite(b inviteBundle) error {
 	if len(b.password) != 0 {
 		defer clear(b.password)
 	}
-	yesno := func(v bool) string {
-		if v {
-			return "yes"
-		}
-		return "no"
+	if b.byPassword() == (b.kp != nil) || (b.kp != nil && len(b.kp.PrivatePEM) == 0) {
+		return fmt.Errorf("invite requires exactly one nonempty credential")
 	}
 	passwordLine := "disabled"
 	if b.byPassword() {
@@ -111,34 +109,30 @@ Host: %s
 Port: %d
 User: %s
 Expires: %s%s
-Sudo: %s
+Managed sudo: %s
 Login: %s
 Password login: %s
 Auto revoke: %s
 Auto revoke unit: %s
 Sshd exception: %s
 `,
-		b.host, b.port, b.user, b.expires, b.serverLocalSuffix(), yesno(b.sudo),
-		b.loginLine(), passwordLine, yesno(b.auto), orNone(b.autoUnit), orNone(b.sshdDropIn))
+		b.host, b.port, b.user, b.expires, b.serverLocalSuffix(), ynStr(b.sudo),
+		b.loginLine(), passwordLine, ynStr(b.auto), orNone(b.autoUnit), orNone(b.sshdDropIn))
+	if !b.sudo {
+		fmt.Fprintln(&out, a.P.M("本工具未新增 sudo 授权。请另行核对主机已有策略和用户组。",
+			"This tool added no sudo grant. Check existing host policies and group memberships separately."))
+	}
 
-	// The credential only. The SSH login command that used to sit here was dropped:
-	// the header carries the Host, Port, and User to build it from, and the noise
-	// was not worth it for a recipient who runs ssh.
+	// Never embed a credential in a shell command. Interactive shells can save
+	// an entire here-document in history. Write secret bytes directly to avoid
+	// additional copies in fmt's pooled buffers.
+	out.WriteByte('\n')
 	if b.byPassword() {
-		fmt.Fprintf(&out, "\n%s\n%s\n",
-			a.P.M("登录密码（只显示这一次）:", "Login password (shown only once):"), b.password)
-	} else {
-		fmt.Fprintf(&out, `
-%s
-(
-umask 077
-set -C
-[ ! -e './%s.key' ] && [ ! -L './%s.key' ] || exit 1
-cat > './%s.key' <<'EOF_KEY'
-%sEOF_KEY
-)
-`,
-			a.P.M("保存私钥命令:", "Save private key command:"), b.user, b.user, b.user, b.kp.PrivatePEM)
+		fmt.Fprintln(&out, a.P.M("登录密码（只显示这一次）", "Login password (shown only once)"))
+		out.Write(b.password)
+		out.WriteByte('\n')
+	} else if err := a.printKeyImport(&out, b); err != nil {
+		return err
 	}
 
 	if b.sshdDropIn != "" {
@@ -161,11 +155,10 @@ cat > './%s.key' <<'EOF_KEY'
 		secret = a.P.M("密码", "password")
 	}
 	fmt.Fprint(&out, "\n"+a.P.M(
-		"安全提醒: "+secret+"只显示这一次、服务器不保存；仅通过可信私聊发送；用完立即撤销。",
-		"Security notes: the "+secret+" is shown only once and not stored on the server; send only via trusted private chat; revoke immediately after use.")+
+		"请通过受控加密渠道单独交付"+secret+"，避免日志、录屏或聊天备份留存。独立核对服务器 SSH 主机指纹，用完立即撤销。",
+		"Deliver the "+secret+" separately over a protected encrypted channel. Avoid logs, recordings and chat backups. Verify the server's SSH host fingerprint independently and revoke immediately after use.")+
 		"\n\n----- END LINUX TEMP ADMIN INVITE -----\n")
-	_, err := a.Out.Write(out.Bytes())
-	return err
+	return a.writeInviteOutput(out.Bytes())
 }
 
 // --- helpers ---

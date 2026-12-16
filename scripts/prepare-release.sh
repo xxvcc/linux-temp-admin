@@ -41,7 +41,7 @@ TAG="${1:?usage: prepare-release.sh vX.Y.Z /absolute/source/repo /absolute/prepa
 SOURCE_DIR="${2:?usage: prepare-release.sh vX.Y.Z /absolute/source/repo /absolute/prepared-dir}"
 OUT_DIR="${3:?usage: prepare-release.sh vX.Y.Z /absolute/source/repo /absolute/prepared-dir}"
 REPO="xxvcc/linux-temp-admin"
-GO_VERSION="go1.26.10"
+GO_VERSION="go1.26.12"
 MAX_BINARY_BYTES=67108864
 MAX_METADATA_BYTES=1048576
 MAX_SOURCE_ARCHIVE_BYTES=134217728
@@ -377,9 +377,8 @@ download_draft_asset SHA256SUMS "$MAX_METADATA_BYTES"
 for name in linux-temp-admin-linux-amd64 linux-temp-admin-linux-arm64 SHA256SUMS; do
   [[ -f "$work/ci/$name" && ! -L "$work/ci/$name" ]] || { echo "missing regular CI asset: $name" >&2; exit 1; }
 done
-[[ "$(awk 'NF {print $2}' "$work/ci/SHA256SUMS")" == $'linux-temp-admin-linux-amd64\nlinux-temp-admin-linux-arm64' ]] \
-  || { echo "CI SHA256SUMS must name exactly amd64 and arm64, in order" >&2; exit 1; }
-( cd "$work/ci" && sha256sum -c --strict SHA256SUMS )
+( cd "$work/ci" && sha256sum linux-temp-admin-linux-amd64 linux-temp-admin-linux-arm64 | cmp - SHA256SUMS ) \
+  || { echo "CI SHA256SUMS is noncanonical or does not match both binaries" >&2; exit 1; }
 for arch in amd64 arm64; do
   asset="$work/ci/linux-temp-admin-linux-${arch}"
   [[ -s "$asset" && "$(wc -c < "$asset")" -le "$MAX_BINARY_BYTES" ]] \

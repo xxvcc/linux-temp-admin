@@ -171,27 +171,18 @@ func (a *App) doctorRegistryIdentity() (doctorRegistryState, doctorResult) {
 
 	records, err := a.Registry.List()
 	if err != nil {
-		a.warnf("%s: %v", a.P.M("无法读取注册表", "cannot read registry"), err)
+		if errors.Is(err, registry.ErrRegistryLost) {
+			a.warnf("%s: %v", a.P.M(
+				"登记表数据文件缺失，但身份序列证明此前已使用过本工具。请从可信备份恢复登记表，并核对身份序列和现有授权，切勿创建空表",
+				"the registry data file was missing despite evidence of prior use. Restore the registry from trusted backup and reconcile the sequence and grants before continuing"), err)
+		} else {
+			a.warnf("%s: %v", a.P.M("无法读取注册表", "cannot read registry"), err)
+		}
 		result.fail()
 		return state, result
 	}
 	state.records = records
 	state.readable = true
-	// CheckIntegrity cannot see this: once Init has recreated the data file, an
-	// empty registry trivially satisfies every sequence invariant. doctor runs in
-	// its own process and never calls Init, so it asks the store to observe the
-	// absence directly rather than reading a flag only invite and revoke can set.
-	lostHighest, registryLost, lostErr := a.Registry.InspectRegistryLoss()
-	if lostErr != nil {
-		a.warnf("%s: %v", a.P.M("无法判断登记表数据文件是否丢失", "cannot determine whether the registry data file was lost"), lostErr)
-		result.fail()
-	}
-	if registryLost {
-		a.warnf("%s", a.P.M(
-			fmt.Sprintf("登记表数据文件缺失但身份序列已记录先前的分配（最高 %d）：这不是全新安装，本工具此前创建的账号已失去证明其归属的登记行。撤销和孤儿清扫都依赖该证据。请从可信备份恢复登记表，不要以当前这份空表继续运作。", lostHighest),
-			fmt.Sprintf("the registry data file was missing while the identity sequence already recorded prior allocations (highest %d): this is not a fresh install, and every account this tool created before now has lost the row that proves it owns them. Revoke and the orphan sweeps rely on that evidence. Restore the registry from trusted backup rather than continuing on the empty one it had to recreate.", lostHighest)))
-		result.fail()
-	}
 	if integrityErr := a.Registry.CheckIntegrity(); integrityErr != nil {
 		if errors.Is(integrityErr, registry.ErrIdentitySequenceMissing) {
 			a.warnf("%s", a.P.M(
@@ -212,6 +203,20 @@ func (a *App) doctorRegistryIdentity() (doctorRegistryState, doctorResult) {
 
 func (a *App) doctorRegisteredAccountIdentity(rec registry.Record) doctorResult {
 	var result doctorResult
+	var unresolvedDelivery bool
+	if a.Registry != nil {
+		if pending, err := a.Registry.DeliveryPending(rec); err != nil {
+			unresolvedDelivery = true
+			a.warnf("%s %s: %v", a.P.M("无法核验凭据交付标记", "cannot verify delivery marker for"), rec.User, err)
+			result.fail()
+		} else if pending {
+			unresolvedDelivery = true
+			a.warnf("%s%s", a.P.M(
+				"邀请交付结果未知，账号可能已激活。请核对身份并使用 revoke 完成回收，勿复用凭据：",
+				"invite delivery is uncertain and the account may be active. Verify identity and use revoke to finish cleanup. Do not reuse credentials for "), rec.User)
+			result.fail()
+		}
+	}
 	pw, exists, lookupErr := a.lookupUser(rec.User)
 	if lookupErr != nil {
 		a.warnf("%s %s: %v", a.P.M("无法验证登记账号身份：", "cannot verify registered account identity:"), rec.User, lookupErr)
@@ -231,8 +236,8 @@ func (a *App) doctorRegisteredAccountIdentity(rec registry.Record) doctorResult 
 		result.fail()
 	case registeredQuarantine:
 		a.info(a.P.M(
-			"账号访问已撤销，用户名和 UID 正隔离至 "+rec.QuarantineUntil+"，之后由持久化任务完成删除：",
-			"account access is revoked; its name and UID are quarantined until "+rec.QuarantineUntil+" and a persistent task will then finish deletion: ") + rec.User)
+			"登记的用户名和 UID 隔离截止时间为 "+rec.QuarantineUntil+"，账号为 ",
+			"recorded name and UID quarantine deadline is "+rec.QuarantineUntil+" for ") + rec.User)
 	case registeredRecoveryManual:
 		a.warnf("%s%s", a.P.M(
 			"活账号的删除恢复见证未绑定当前世代或已不匹配；自动删除、--yes 和卸载批量删除均被拒绝。人工核查后，请直接运行 linux-temp-admin revoke --force 并输入完整用户名：",
@@ -243,6 +248,11 @@ func (a *App) doctorRegisteredAccountIdentity(rec registry.Record) doctorResult 
 			"registry row is still an incomplete pending creation intent and cannot prove the current account identity: "), rec.User)
 		result.fail()
 	case registeredMissing:
+		if unresolvedDelivery {
+			// Compact intentionally retains rows with unresolved delivery markers.
+			a.warnf("%s%s", a.P.M("登记指向已不存在的账号：", "registry row points to an absent account: "), rec.User)
+			break
+		}
 		a.warnf("%s%s", a.P.M("登记指向已不存在的账号（可用 linux-temp-admin cleanup-expired --compact 清理）：",
 			"registry row points to an absent account (remove it with linux-temp-admin cleanup-expired --compact): "), rec.User)
 		result.fail()

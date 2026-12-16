@@ -581,6 +581,27 @@ func TestGrantAndRemoveRefuseInvalidNames(t *testing.T) {
 	}
 }
 
+func TestRemovalKeepsPendingIfDropInReappearsDuringReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "managed.conf")
+	pending := path + removePendingSuffix
+	if err := os.WriteFile(pending, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{
+		Validate: func() error { return nil },
+		Reload:   func() error { return os.WriteFile(path, []byte("replacement"), 0o600) },
+	}
+	if err := m.finishRemovalLocked(path); err == nil {
+		t.Fatal("removal succeeded even though the drop-in reappeared during reload")
+	}
+	if _, err := os.Lstat(pending); err != nil {
+		t.Fatalf("pending reload marker lost: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "replacement" {
+		t.Fatal("replacement was changed during confirmation")
+	}
+}
+
 func TestRemoveWithNoDropIn(t *testing.T) {
 	// revoke calls this for every account, including the ones that never needed an
 	// sshd exception. It must be a silent no-op -- and must neither validate nor

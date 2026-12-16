@@ -79,20 +79,6 @@ var managedMailRoots = []string{"/var/mail", "/var/spool/mail"}
 // disappearance race without relying on scheduler timing.
 var unlinkManagedMailAt = unix.Unlinkat
 
-func syncAndConfirmManagedMailAbsent(dir *os.File, root, name, operation string) error {
-	if err := syncRemovalParent(dir, operation); err != nil {
-		return err
-	}
-	var spool unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), name, &spool, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
-		if err == nil {
-			return fmt.Errorf("managed mail spool %s/%s reappeared during cleanup", root, name)
-		}
-		return fmt.Errorf("verify managed mail spool absence after directory sync %s/%s: %w", root, name, err)
-	}
-	return nil
-}
-
 // removeManagedMail removes only a conventional single-file system mailbox
 // still owned by the captured account UID. Account helpers are intentionally
 // invoked without recursive-home flags, so this preserves the mail-spool part of
@@ -198,7 +184,7 @@ func removeManagedMailAt(root string, expected Passwd) (returnErr error) {
 	if errors.Is(err, unix.ENOENT) {
 		// This can be a retry after unlink succeeded but the previous directory sync
 		// failed. Re-sync the observed absence before allowing the UID to be released.
-		return syncAndConfirmManagedMailAbsent(dir, root, expected.Name, "managed mail spool absence confirmation")
+		return syncAndConfirmAbsent(dir, expected.Name, "managed mail spool", "managed mail spool absence confirmation")
 	}
 	if err != nil {
 		return fmt.Errorf("inspect managed mail spool %s/%s: %w", root, expected.Name, err)
@@ -211,7 +197,7 @@ func removeManagedMailAt(root string, expected Passwd) (returnErr error) {
 	}
 	if err := unlinkManagedMailAt(int(dir.Fd()), expected.Name, 0); err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return syncAndConfirmManagedMailAbsent(dir, root, expected.Name, "managed mail spool absence confirmation")
+			return syncAndConfirmAbsent(dir, expected.Name, "managed mail spool", "managed mail spool absence confirmation")
 		}
 		return fmt.Errorf("remove managed mail spool %s/%s: %w", root, expected.Name, err)
 	}
@@ -221,5 +207,5 @@ func removeManagedMailAt(root string, expected Passwd) (returnErr error) {
 		}
 		return fmt.Errorf("verify managed mail spool removal %s/%s: %w", root, expected.Name, err)
 	}
-	return syncAndConfirmManagedMailAbsent(dir, root, expected.Name, "managed mail spool removal")
+	return syncAndConfirmAbsent(dir, expected.Name, "managed mail spool", "managed mail spool removal")
 }

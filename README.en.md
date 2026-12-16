@@ -8,15 +8,17 @@
 
 > One command creates a time-limited SSH administrator account for a trusted collaborator and schedules automatic revocation at expiry.
 
-**linux-temp-admin** avoids sharing the root password and never stores the invite's private key on the server. It creates a temporary account, prints a bundle you can forward privately, and schedules revocation of the managed account, SSH key, and sudo grant.
+**linux-temp-admin** creates a separate account for each collaborator so you can keep the root password private. It generates an SSH key pair for the new account and schedules revocation of the managed account, public key and sudo grant by default.
 
 The program is one static binary for amd64 and arm64 Linux, on both glibc and musl. Account, SSH, and scheduler operations still use the host's standard administration tools.
 
 [中文](README.md) | English
 
-## Quick start
+## First installation
 
-Run this in a shell that supports `pipefail`:
+**For fleets of VPS hosts, follow the [high-assurance first install](docs/installing.en.md#high-assurance-first-install).** Independently verify the installer digest at a pinned commit and specify a verified release version. Run `doctor` after installation and create an invite separately as described below.
+
+If you accept running the mirror's response directly as root, the following shortcut works in an interactive shell that supports `pipefail`.
 
 ```bash
 set -o pipefail
@@ -27,7 +29,7 @@ curl -fsSL https://dl.ll.cd/linux-temp-admin/install.sh | /usr/bin/sudo /bin/sh 
 The tool then:
 
 1. creates a temporary account with a random name;
-2. generates a one-time SSH key and prints an invite bundle;
+2. generates an SSH key pair and displays the invite credential once.
 3. grants passwordless sudo by default and schedules automatic revocation after 24 hours;
 4. checks the effective sshd configuration before creation, refusing a definite blocker and reporting incomplete knowledge as `UNVERIFIED`.
 
@@ -39,7 +41,7 @@ The quick start obtains the installer from the official mirror and sends it to a
 - primary support for Debian, Ubuntu, RHEL, Rocky, AlmaLinux, Fedora, and common aaPanel environments;
 - best-effort support for Alpine and Arch Linux;
 - permission to obtain root through `/usr/bin/sudo`;
-- curl, OpenSSL 3, sha256sum, and timeout for the installer.
+- curl, OpenSSL 3, sha256sum, timeout, sync, flock and date with `date -u -d @SECONDS` support for the installer.
 
 After installation, run:
 
@@ -51,23 +53,30 @@ After installation, run:
 
 ## Create and deliver an invite
 
-The quick start already creates the first invite. Later invites can be created with:
+The shortcut includes one invite. To create an invite separately, run the following command.
 
 ```bash
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --sudo
 ```
 
-The interactive flow shows the account, host, port, expiry, sudo state, and login verdict, followed by a command that saves the one-time private key. Only the public key is stored on the server.
+Before confirming, check the account, host, port, expiry, `managed-sudo` and login verdict. Terminal invites default to passwordless sudo. With `--yes` or non-terminal input, you must specify `--host` and sudo is off by default. Granting it requires `--sudo`, an explicit `--user` and a matching `--confirm-sudo`.
 
 The terminal asks for the lifetime once: press Enter for the default 24 hours or enter another number of hours. A permanent account requires an explicit `never`. The complete summary is shown for confirmation before creation.
 
-Send the complete bundle through trusted private chat. After saving the key, the collaborator builds the SSH command from the bundle's Host, Port, and User fields, for example:
+**The private key appears once and works repeatedly while access is active.** Issue a separate invite per person and host. Send the key separately from the connection details over a protected encrypted channel. Avoid screen recordings, clipboard sync, group chats and tickets.
 
-```bash
-ssh -i ./xxvcc-a1b2c3d4e5.key -p 22 xxvcc-a1b2c3d4e5@203.0.113.10
-```
+**The person who will use the key should follow these steps.** Use your own local account on the device where you receive and save the key and start the SSH connection. Choose one method. Include both the BEGIN and END lines when copying the key.
 
-The real private key is shown only once. Never put an invite bundle in a group chat, ticket, Notion page, or public site.
+**Never run the import or `ssh` command in the terminal of the VPS where the temporary account was created. Never paste the key there.** If your current window is connected to that VPS over SSH, leave it open and start a new terminal on the receiving device.
+
+- **Graphical SSH app** — no commands needed. Under Keys, select Import private key, paste the key and save it. Create a connection with the Host, Port and User from the invite and select the saved key.
+- **Local terminal** (Linux, macOS or WSL with Bash and OpenSSL) — run the import command under Option B in a trusted invite. Check the current user, device name and save path shown on screen. If any of them looks wrong, press `Ctrl+C` to cancel. Wait for “Paste only if correct” on a new line before pasting the full key. Input stays hidden. Press Enter, then `Ctrl+D`. After “Saved”, run the `ssh` command in step 3 in the same terminal.
+
+Option B checks SHA-256 and saves the key on the receiving device as `~/.ssh/<username>.key` with mode `0600`. For example, an invite with User `ops-demo` uses `~/.ssh/ops-demo.key`.
+
+Invites for the same username share a path, even across servers or after reissue. An existing file stops the import. Check which connections use the old key before renaming it and keeping it safe, or import the new key in an SSH app. Avoid deleting the old key.
+
+If the command fails or the shell prompt returns, **do not paste the key**. On first connection, verify the server's SSH host fingerprint with the administrator over an independent channel.
 
 ## Inspect and revoke
 
@@ -107,7 +116,7 @@ Use a 12-hour lifetime:
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --sudo --hours 12
 ```
 
-Create a regular account without sudo:
+Use `--no-sudo` or `--sudo=false` to skip the managed sudo grant. The invite field `Managed sudo: no` only covers this tool. Check existing policies and supplementary groups separately.
 
 ```bash
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --no-sudo
@@ -119,19 +128,19 @@ Set the host, port, or username prefix:
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --host admin.example.com --port 2222 --prefix ops --sudo
 ```
 
-When public-key login is disabled, create an account-scoped sshd exception:
+If host policy permits a per-account SSH exception, review the proposed changes before accepting. The exception may allow a public key alone to replace multi-factor authentication for this account.
 
 ```bash
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --sudo --fix-sshd
 ```
 
-This does not modify the global sshd policy, and a successful account revoke removes the exception. See the [operator guide](docs/operator-guide.en.md) for automation, password login, permanent accounts, and complete troubleshooting.
+The exception applies only to the invited account. A successful revoke removes it. See the [operator guide](docs/operator-guide.en.md) for automation, password login, permanent accounts and troubleshooting.
 
 ## Security essentials
 
 - `--sudo` grants NOPASSWD sudo, which is effectively full root access. Use it only for trusted people;
 - a temporary administrator with root can create separate persistence that this tool cannot discover or remove during revoke;
-- the invite's private key is shown once, must travel only through trusted private chat, and should be revoked as soon as work ends;
+- Protect each private key separately and revoke access as soon as work ends.
 - the official mirror at `https://dl.ll.cd/linux-temp-admin` is the default source. Only transport failures redownload a complete set from GitHub; after a valid mirror index, fallback remains on the same release, while checksum, signature, or version failures stop immediately;
 - private-key output is refused when stdout is not a terminal unless automation explicitly acknowledges the output channel;
 - do not edit the registry under `/var/lib/linux-temp-admin` by hand.

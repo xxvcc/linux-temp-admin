@@ -40,7 +40,8 @@ func TestSSHPortFromConfig(t *testing.T) {
 		{name: "direct port before include", content: "Port=2225\nInclude=ports.conf\n", want: 2225, ok: true},
 		{name: "active include without direct port", content: "Include ports.conf\n", wantErr: true},
 		{name: "active equals include without direct port", content: "Include=ports.conf\n", wantErr: true},
-		{name: "first wins", content: "Port 1000\nPort 2020\n", want: 1000, ok: true},
+		{name: "distinct ports need a choice", content: "Port 1000\nPort 2020\n", wantErr: true},
+		{name: "same port repeated", content: "Port 1000\nPort 1000\n", want: 1000, ok: true},
 		{name: "indented", content: "   Port 2200\n", want: 2200, ok: true},
 		{name: "long preceding line", content: strings.Repeat("x", 70<<10) + "\nPort 2201\n", want: 2201, ok: true},
 		{name: "none", content: "PermitRootLogin no\n"},
@@ -207,6 +208,23 @@ func TestDetectSSHPortReportsFallbackDiagnostics(t *testing.T) {
 			t.Fatalf("DetectSSHPort = (%d, %v), want (2210, nil)", port, err)
 		}
 	})
+}
+
+func TestDetectSSHPortRejectsIncompleteListenerData(t *testing.T) {
+	oldCommand, oldConfig := sshdCommand, sshdConfigPath
+	t.Cleanup(func() { sshdCommand, sshdConfigPath = oldCommand, oldConfig })
+	for _, output := range []string{
+		"port 22\nlistenaddress 0.0.0.0:2222\nlistenaddress not-an-address\n",
+		"port 22\nlistenaddress bad:xyz\n",
+		"port 2222\nport 2200\n",
+	} {
+		dir := t.TempDir()
+		sshdCommand = writeSysinfoCommand(t, dir, "sshd", "printf '%s' '"+output+"'")
+		sshdConfigPath = filepath.Join(dir, "sshd_config")
+		if p, err := DetectSSHPort(); err == nil {
+			t.Errorf("unreliable effective listener data %q reported port %d as confirmed", output, p)
+		}
+	}
 }
 
 func TestInstallPackagesUsesLongBoundedExecution(t *testing.T) {

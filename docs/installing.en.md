@@ -10,7 +10,7 @@ This guide is for administrators who install and maintain `linux-temp-admin`. Se
 - amd64 or arm64;
 - primary support for Debian, Ubuntu, RHEL, Rocky, AlmaLinux, Fedora, and common aaPanel environments;
 - best-effort support for Alpine and Arch Linux;
-- root access plus curl, OpenSSL 3, sha256sum, timeout, sync, and flock for installation;
+- root access plus curl, OpenSSL 3, sha256sum, timeout, sync, flock, and GNU or BusyBox date with `date -u -d @SECONDS` support for installation.
 - `getent` or `nslookup` for GitHub CDN fallback, so every redirect target can be validated and pinned to a public address.
 
 The binary has no dynamic-library or language-runtime dependency. Account lifecycle operations still use the system's `id`, `useradd`, `userdel`, `groupdel`, `usermod`, and `chage`; password login additionally requires `chpasswd`, while granting sudo requires `sudo` and `visudo` for pre-commit policy validation. `groupdel` removes a managed same-name private group only when `userdel` leaves it behind and the registry's `SequentialID` proves its GID; it is therefore a base dependency even on distributions where `userdel` normally removes that group itself. The tool does not fall back to a distro `adduser`/`deluser` or an arbitrary BusyBox account applet: command names alone cannot prove equivalent arguments, configuration, or compile-time shadow/group semantics. Missing tools can be installed through apt, dnf, yum, or apk after interactive confirmation; the account helpers come from Debian's `passwd`, the RPM families' `shadow-utils`, or Alpine/Arch's `shadow` package. With apt, the tool attempts both the index refresh and package installation; a failed refresh remains an error with its diagnostic even if the old cache lets installation complete.
@@ -77,6 +77,10 @@ For a `latest` install or upgrade:
 4. only a transport failure discards the whole mirror set and redownloads it from the same GitHub tag;
 5. checksum, signature, manifest-semantic, and candidate-version failures stop immediately.
 
+The mirror receiver, installer, and upgrader accept only final releases with major version 2 or higher in the stable index. `published_at` must be a valid UTC timestamp ending in `Z`, optionally with one to nine fractional digits. A timestamp more than 24 hours ahead of the local clock, compared in whole seconds, stops processing. Check the clock and release record. The time check cannot rule out replay of an older index. Pin an exact release tag when required.
+
+If the mirror index cannot be downloaded, GitHub Latest must also provide a signed final release of v2 or later. The installer and upgrader check the version embedded in the signed binary before running it. To install a prerelease, pin its exact tag in the installer.
+
 Transport failures include DNS, TLS, timeout, HTTP, empty or oversized responses, and incomplete downloads. A mirror redirect, noncanonical manifest, SHA-256 mismatch, ed25519 verification failure, or version mismatch is not a transport failure and must not be hidden by changing sources.
 
 Official mirror files must be returned directly without redirects. GitHub Release CDN redirects remain HTTPS-only and must resolve to validated public addresses. Every download has connect and total timeouts, hard size limits, and bounded retries.
@@ -102,6 +106,8 @@ Do not obtain both the script and its "expected hash" from the same web page or 
 
 The upgrader follows the same mirror-first, complete-source, fail-closed policy as the installer. By default it replaces only an older version. Use `--force` only for a deliberate same-version reinstall, downgrade, or repair of an unreadable target.
 
+With interactive `upgrade --force`, the first confirmation authorizes the download and signature check only. The command compares the installed and signed candidate versions and warns of a downgrade or incomplete version information before asking for separate installation approval. It checks the installed version again under the lifecycle lock and stops if the version state changed. `--yes` skips the prompts and retains the warnings and recheck. A routine upgrade reports a skipped downgrade separately from an already installed version.
+
 For a public custom source:
 
 ```bash
@@ -116,6 +122,8 @@ A URL containing credentials, tokens, or signed query values must not appear in 
 
 Explicit `--url` and `--url-file` requests use only the operator-selected source and never silently switch to the official mirror or GitHub. They download the selected binary and its detached ed25519 signature and verify them against the embedded keyring, but do not fetch `SHA256SUMS`.
 
+Choose at most one of `--url` and `--url-file` and supply a nonempty value. Each HTTPS URL, including an automatically derived signature URL, is limited to 2048 bytes. The file accepts LF or CRLF line endings.
+
 ## Install a local binary
 
 ```bash
@@ -123,6 +131,8 @@ Explicit `--url` and `--url-file` requests use only the operator-selected source
 ```
 
 `install` places the currently running binary at the standard path without network access or an additional signature check. It is intended for offline hosts and self-built binaries, and copies the current inode through `/proc/self/exe`. Use it only after independently trusting that binary. A different existing target requires explicit `--force`.
+
+All scheduled revocations share the standard command path. During account operations a development build (`-dev`) may make a first installation or reuse an existing command only if both the version and bytes match. Use the installed command or, after verifying the build on an isolated test host, run `./linux-temp-admin install --force` separately to replace it.
 
 ## Diagnose installation failures
 
@@ -137,4 +147,4 @@ Classify the failure first:
 - checksum, signature, manifest, version, or architecture error: integrity failure, stop immediately and do not force a bypass;
 - OpenSSL version, system tool, pidfd, or sshd condition: host-environment problem, follow the concrete `doctor` result.
 
-See [Uninstall](operator-guide.en.md#uninstall) for teardown and managed-account handling.
+If uninstall removed the command but reported a directory sync failure, retry with another verified copy of the binary. The retry syncs the existing parent directory even if the command is absent. See [Uninstall](operator-guide.en.md#uninstall) for teardown and managed-account handling.

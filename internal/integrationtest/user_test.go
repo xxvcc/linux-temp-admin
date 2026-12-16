@@ -33,285 +33,181 @@ func formatError(format string, args ...any) string {
 	return fmt.Sprintf(format, args...)
 }
 
+func (r *cleanupReporter) Cleanup(func()) {}
+
 func isolateUserCleanup(t *testing.T) {
 	t.Helper()
-	oldRunUserdel, oldRunGroupdel := runUserdel, runGroupdel
-	oldLookupUser, oldLookupGroup := lookupSystemUser, lookupSystemGroup
-	oldInspect := inspectLocalGroupDatabase
+	oldRun, oldLookup, oldGroups := runUserdel, lookupSystemUser, lookupSystemGroup
+	oldPasswd, oldGroup, oldGshadow := passwdDatabasePath, groupDatabasePath, gshadowDatabasePath
+	oldHome, oldStat := homeRoot, statFixturePath
 	t.Cleanup(func() {
-		runUserdel, runGroupdel = oldRunUserdel, oldRunGroupdel
-		lookupSystemUser, lookupSystemGroup = oldLookupUser, oldLookupGroup
-		inspectLocalGroupDatabase = oldInspect
+		runUserdel, lookupSystemUser, lookupSystemGroup = oldRun, oldLookup, oldGroups
+		passwdDatabasePath, groupDatabasePath, gshadowDatabasePath = oldPasswd, oldGroup, oldGshadow
+		homeRoot, statFixturePath = oldHome, oldStat
 	})
-	lookupSystemGroup = func(name string) (*user.Group, error) {
-		return nil, user.UnknownGroupError(name)
+	root := t.TempDir()
+	homeRoot = root
+	passwdDatabasePath = filepath.Join(root, "passwd")
+	groupDatabasePath = filepath.Join(root, "group")
+	gshadowDatabasePath = filepath.Join(root, "gshadow")
+	for _, p := range []string{passwdDatabasePath, groupDatabasePath, gshadowDatabasePath} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	inspectLocalGroupDatabase = func(name string) (localGroupArtifacts, error) {
-		_, err := lookupSystemGroup(name)
-		if err == nil {
-			return localGroupArtifacts{group: true, gshadow: true, gshadowPresent: true}, nil
+	statFixturePath = func(path string) (os.FileInfo, error) {
+		if filepath.Dir(path) != root {
+			return nil, os.ErrNotExist
 		}
-		var unknown user.UnknownGroupError
-		if errors.As(err, &unknown) {
-			return localGroupArtifacts{gshadowPresent: true}, nil
-		}
-		return localGroupArtifacts{}, err
+		return os.Lstat(path)
 	}
-}
-
-func TestCleanupUserReportsOnlyUnresolvedRemovalFailures(t *testing.T) {
-	removeErr := errors.New("userdel failed")
-
-	t.Run("missing account is tolerated", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return []byte("not found\n"), removeErr }
-		lookupSystemUser = func(name string) (*user.User, error) { return nil, user.UnknownUserError(name) }
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-missing", true)
-		if len(reporter.errors) != 0 {
-			t.Fatalf("missing account cleanup errors = %v", reporter.errors)
+	runUserdel = func(...string) ([]byte, error) {
+		t.Fatal("unverified account reached userdel")
+		return nil, errors.New("forbidden")
+	}
+	lookupSystemGroup = func(name string) (*user.Group, error) { return nil, user.UnknownGroupError(name) }
+	lookupSystemUser = func(name string) (*user.User, error) {
+		current, live, err := readAccount(name)
+		if err != nil {
+			return nil, err
 		}
-		RequireUserAbsent(reporter, "lta-missing", true)
-		if len(reporter.fatals) != 0 {
-			t.Fatalf("missing account pre-clean failures = %v", reporter.fatals)
-		}
-	})
-
-	t.Run("surviving account is reported with diagnostics", func(t *testing.T) {
-		isolateUserCleanup(t)
-		var gotArgs []string
-		runUserdel = func(args ...string) ([]byte, error) {
-			gotArgs = append([]string(nil), args...)
-			return []byte("account is busy\n"), removeErr
-		}
-		lookupSystemUser = func(name string) (*user.User, error) { return &user.User{Username: name}, nil }
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-busy", true)
-		wantArgs := []string{"-r", "-f", "--", "lta-busy"}
-		if !reflect.DeepEqual(gotArgs, wantArgs) {
-			t.Fatalf("userdel args = %v, want %v", gotArgs, wantArgs)
-		}
-		if len(reporter.errors) != 1 || !strings.Contains(reporter.errors[0], "still exists") || !strings.Contains(reporter.errors[0], "account is busy") {
-			t.Fatalf("surviving account cleanup errors = %v", reporter.errors)
-		}
-	})
-
-	t.Run("strict pre-clean aborts on a surviving account", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return []byte("account is busy\n"), removeErr }
-		lookupSystemUser = func(name string) (*user.User, error) { return &user.User{Username: name}, nil }
-		reporter := &cleanupReporter{}
-		RequireUserAbsent(reporter, "lta-stale", true)
-		if len(reporter.fatals) != 1 || !strings.Contains(reporter.fatals[0], "still exists") || len(reporter.errors) != 0 {
-			t.Fatalf("strict pre-clean reports: fatal=%v errors=%v", reporter.fatals, reporter.errors)
-		}
-	})
-
-	t.Run("successful removal verifies user and group absence", func(t *testing.T) {
-		isolateUserCleanup(t)
-		groupLookups := 0
-		userLookups := 0
-		runUserdel = func(args ...string) ([]byte, error) {
-			if reflect.DeepEqual(args, []string{"-r", "--", "lta-gone"}) {
-				return nil, nil
-			}
-			return nil, errors.New("unexpected argv")
-		}
-		lookupSystemUser = func(name string) (*user.User, error) {
-			userLookups++
+		if !live {
 			return nil, user.UnknownUserError(name)
 		}
-		lookupSystemGroup = func(name string) (*user.Group, error) {
-			groupLookups++
-			return nil, user.UnknownGroupError(name)
-		}
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-gone", false)
-		if len(reporter.errors) != 0 {
-			t.Fatalf("successful cleanup errors = %v", reporter.errors)
-		}
-		if groupLookups != 1 {
-			t.Fatalf("group lookups = %d, want 1", groupLookups)
-		}
-		if userLookups != 2 {
-			t.Fatalf("user lookups = %d, want pre/post group checks", userLookups)
-		}
-	})
-
-	t.Run("successful userdel with surviving account is rejected", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return nil, nil }
-		lookupSystemUser = func(name string) (*user.User, error) { return &user.User{Username: name}, nil }
-		runGroupdel = func(...string) ([]byte, error) {
-			t.Fatal("surviving account reached groupdel")
-			return nil, nil
-		}
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-survivor", false)
-		if len(reporter.errors) != 1 || !strings.Contains(reporter.errors[0], "reported success") || !strings.Contains(reporter.errors[0], "still exists") {
-			t.Fatalf("successful userdel survivor errors = %v", reporter.errors)
-		}
-	})
+		return &user.User{Username: name, Uid: current.uid, Gid: current.gid, HomeDir: current.home}, nil
+	}
 }
 
-func TestCleanupUserRemovesAndRechecksSameNameGroup(t *testing.T) {
-	removeErr := errors.New("groupdel failed")
-
-	t.Run("confirmed missing user still triggers group cleanup", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) {
-			return []byte("user does not exist\n"), errors.New("userdel failed")
-		}
-		lookupSystemUser = func(name string) (*user.User, error) {
-			return nil, user.UnknownUserError(name)
-		}
-		lookups := 0
-		lookupSystemGroup = func(name string) (*user.Group, error) {
-			lookups++
-			if lookups == 1 {
-				return &user.Group{Name: name}, nil
+func TestRequireUserAbsentOnlyInspects(t *testing.T) {
+	for _, tc := range []string{"outside", "passwd", "group", "gshadow", "home", "symlink", "NSS", "group NSS", "NSS error", "malformed group"} {
+		t.Run(tc, func(t *testing.T) {
+			isolateUserCleanup(t)
+			name := Name("lta-stale")
+			var err error
+			switch tc {
+			case "outside":
+				name = "postgres"
+			case "passwd":
+				err = os.WriteFile(passwdDatabasePath, []byte(name+":x:1001:1001:a:/home/"+name+":/bin/sh\n"), 0o600)
+			case "group":
+				err = os.WriteFile(groupDatabasePath, []byte(name+":x:1001:\n"), 0o600)
+			case "gshadow":
+				err = os.WriteFile(gshadowDatabasePath, []byte(name+":!::\n"), 0o600)
+			case "home":
+				err = os.Mkdir(filepath.Join(homeRoot, name), 0o700)
+			case "symlink":
+				err = os.Symlink("broken", filepath.Join(homeRoot, name))
+			case "NSS":
+				lookupSystemUser = func(string) (*user.User, error) { return &user.User{Username: name}, nil }
+			case "NSS error":
+				lookupSystemUser = func(string) (*user.User, error) { return nil, errors.New("unavailable") }
+			case "group NSS":
+				lookupSystemGroup = func(string) (*user.Group, error) { return &user.Group{Name: name}, nil }
+			case "malformed group":
+				err = os.WriteFile(groupDatabasePath, []byte("bad\n"), 0o600)
 			}
-			return nil, user.UnknownGroupError(name)
-		}
-		groupdelCalls := 0
-		runGroupdel = func(...string) ([]byte, error) {
-			groupdelCalls++
-			return nil, nil
-		}
-
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-group", false)
-		if len(reporter.errors) != 0 {
-			t.Fatalf("confirmed missing user cleanup errors = %v", reporter.errors)
-		}
-		if groupdelCalls != 1 || lookups != 2 {
-			t.Fatalf("group cleanup calls: groupdel=%d lookups=%d, want 1 and 2", groupdelCalls, lookups)
-		}
-	})
-
-	t.Run("groupdel success is rechecked", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return nil, nil }
-		lookups := 0
-		lookupSystemGroup = func(name string) (*user.Group, error) {
-			lookups++
-			if lookups == 1 {
-				return &user.Group{Name: name}, nil
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil, user.UnknownGroupError(name)
-		}
-		var gotArgs []string
-		runGroupdel = func(args ...string) ([]byte, error) {
-			gotArgs = append([]string(nil), args...)
-			return nil, nil
-		}
-
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-group", false)
-		if len(reporter.errors) != 0 {
-			t.Fatalf("successful group cleanup errors = %v", reporter.errors)
-		}
-		if !reflect.DeepEqual(gotArgs, []string{"--", "lta-group"}) {
-			t.Fatalf("groupdel args = %v, want [-- lta-group]", gotArgs)
-		}
-		if lookups != 2 {
-			t.Fatalf("group lookups = %d, want 2", lookups)
-		}
-	})
-
-	t.Run("groupdel failure with surviving group is reported", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return nil, nil }
-		lookupSystemGroup = func(name string) (*user.Group, error) {
-			return &user.Group{Name: name}, nil
-		}
-		runGroupdel = func(...string) ([]byte, error) {
-			return []byte("group is busy\n"), removeErr
-		}
-
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-group", false)
-		if len(reporter.errors) != 1 || !strings.Contains(reporter.errors[0], "residue still exists") || !strings.Contains(reporter.errors[0], "group is busy") {
-			t.Fatalf("failed group cleanup errors = %v", reporter.errors)
-		}
-	})
-
-	t.Run("groupdel nonzero is tolerated after confirmed deletion", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return nil, nil }
-		lookups := 0
-		lookupSystemGroup = func(name string) (*user.Group, error) {
-			lookups++
-			if lookups == 1 {
-				return &user.Group{Name: name}, nil
+			r := &cleanupReporter{}
+			if a := RequireUserAbsent(r, name); a != nil || len(r.fatals) != 1 {
+				t.Fatalf("accepted preexisting or unverified fixture: %+v, %v", a, r.fatals)
 			}
-			return nil, user.UnknownGroupError(name)
-		}
-		runGroupdel = func(...string) ([]byte, error) {
-			return []byte("database warning\n"), removeErr
-		}
-
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-group", false)
-		if len(reporter.errors) != 0 {
-			t.Fatalf("confirmed group deletion errors = %v", reporter.errors)
-		}
-	})
-
-	t.Run("successful groupdel with surviving group is reported", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return nil, nil }
-		lookupSystemGroup = func(name string) (*user.Group, error) {
-			return &user.Group{Name: name}, nil
-		}
-		runGroupdel = func(...string) ([]byte, error) { return nil, nil }
-
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-group", false)
-		if len(reporter.errors) != 1 || !strings.Contains(reporter.errors[0], "reported success") || !strings.Contains(reporter.errors[0], "residue still exists") {
-			t.Fatalf("unremoved group errors = %v", reporter.errors)
-		}
-	})
+		})
+	}
 }
 
-func TestCleanupUserReportsUnverifiableGroupState(t *testing.T) {
-	lookupErr := errors.New("group database unavailable")
-
-	t.Run("before groupdel", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return nil, nil }
-		lookupSystemGroup = func(string) (*user.Group, error) { return nil, lookupErr }
-		runGroupdel = func(...string) ([]byte, error) {
-			t.Fatal("groupdel ran without a confirmed group")
-			return nil, nil
-		}
-
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-group", false)
-		if len(reporter.errors) != 1 || !strings.Contains(reporter.errors[0], "cannot verify group/gshadow absence") {
-			t.Fatalf("unverifiable initial group state errors = %v", reporter.errors)
-		}
-	})
-
-	t.Run("after groupdel", func(t *testing.T) {
-		isolateUserCleanup(t)
-		runUserdel = func(...string) ([]byte, error) { return nil, nil }
-		lookups := 0
-		lookupSystemGroup = func(name string) (*user.Group, error) {
-			lookups++
-			if lookups == 1 {
-				return &user.Group{Name: name}, nil
+func TestFixtureCleanupRequiresSuccessfulCreationAndMatchingIdentity(t *testing.T) {
+	for _, tc := range []string{"clean", "failed creation", "uid", "gid", "marker", "home", "shell", "NSS", "symlink", "busy", "group left behind", "partial cleanup"} {
+		t.Run(tc, func(t *testing.T) {
+			isolateUserCleanup(t)
+			name := Name("xxvcc-integration")
+			if len(name) > 32 || !testAccountName(name) || name == Name("xxvcc-integration") {
+				t.Fatalf("unsafe generated name %q", name)
 			}
-			return nil, lookupErr
-		}
-		runGroupdel = func(...string) ([]byte, error) { return nil, nil }
-
-		reporter := &cleanupReporter{}
-		CleanupUser(reporter, "lta-group", false)
-		if len(reporter.errors) != 1 || !strings.Contains(reporter.errors[0], "group/gshadow absence cannot be verified") {
-			t.Fatalf("unverifiable final group state errors = %v", reporter.errors)
-		}
-	})
+			r := &cleanupReporter{}
+			a := RequireUserAbsent(r, name)
+			if a == nil || len(r.fatals) != 0 {
+				t.Fatal(r.fatals)
+			}
+			fields := []string{name, "x", "1001", "1001", "marker", filepath.Join(homeRoot, name), "/bin/sh"}
+			writeEntry := func() error {
+				return os.WriteFile(passwdDatabasePath, []byte(strings.Join(fields, ":")+"\n"), 0o600)
+			}
+			err := a.create([]string{"-c", "marker", name}, func() error {
+				if err := writeEntry(); err != nil {
+					return err
+				}
+				if tc == "failed creation" {
+					return errors.New("useradd failed")
+				}
+				return nil
+			})
+			if (err != nil) != (tc == "failed creation") {
+				t.Fatal(err)
+			}
+			switch tc {
+			case "uid":
+				fields[2] = "1002"
+			case "gid":
+				fields[3] = "1002"
+			case "marker":
+				fields[4] = "replacement"
+			case "home":
+				fields[5] = "/another"
+			case "shell":
+				fields[6] = "/bin/bash"
+			case "NSS":
+				lookupSystemUser = func(string) (*user.User, error) { return nil, errors.New("lookup failed") }
+			case "symlink":
+				if err := os.Symlink("other", fields[5]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writeEntry(); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			if tc == "clean" || tc == "busy" || tc == "group left behind" || tc == "partial cleanup" {
+				runUserdel = func(args ...string) ([]byte, error) {
+					calls++
+					if !reflect.DeepEqual(args, []string{"-r", "--", name}) {
+						t.Fatalf("unsafe cleanup: %v", args)
+					}
+					if tc == "busy" {
+						return []byte("account busy"), errors.New("userdel failed")
+					}
+					if tc == "partial cleanup" {
+						if err := os.WriteFile(passwdDatabasePath, nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						return []byte("cleanup hook failed"), errors.New("userdel failed")
+					}
+					if tc == "group left behind" {
+						if err := os.WriteFile(groupDatabasePath, []byte(name+":x:1001:\n"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return nil, os.WriteFile(passwdDatabasePath, nil, 0o600)
+				}
+			}
+			err = a.Remove()
+			if (err == nil) != (tc == "clean") {
+				t.Fatalf("unexpected cleanup result: %v", err)
+			}
+			if tc == "partial cleanup" && !strings.Contains(err.Error(), "cleanup hook failed") {
+				t.Fatal(err)
+			}
+			if tc == "clean" || tc == "partial cleanup" {
+				if err := a.Remove(); err != nil || calls != 1 {
+					t.Fatalf("non-idempotent cleanup: calls=%d err=%v", calls, err)
+				}
+			}
+			if tc == "busy" && !strings.Contains(err.Error(), "account busy") {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 func TestInspectLocalGroupDatabaseFilesIncludesGShadow(t *testing.T) {
@@ -345,30 +241,6 @@ func TestInspectLocalGroupDatabaseFilesIncludesGShadow(t *testing.T) {
 	}
 }
 
-// TestRemoveUserRefusesNamesOutsideTheSuite pins the guard on a helper that runs
-// `userdel -r -f` as root from roughly thirty fixtures. It used to delete
-// whatever name it was handed, so a typo or a fixture reusing a real login would
-// have taken that account and its home directory with it.
-func TestRemoveUserRefusesNamesOutsideTheSuite(t *testing.T) {
-	for _, name := range []string{"root", "nobody", "postgres", "", "not a name", "../etc"} {
-		if err := removeUser(name, true); err == nil || !strings.Contains(err.Error(), "refusing to remove") {
-			t.Errorf("removeUser(%q) = %v, want a namespace refusal", name, err)
-		}
-	}
-	// Names this suite does create must still be accepted by the guard; they fail
-	// later, on the absent account, not here.
-	for _, name := range []string{"xxvcc-a1b2c3d4e5", "ltalegacycompact1"} {
-		if err := removeUser(name, true); err != nil && strings.Contains(err.Error(), "refusing to remove") {
-			t.Errorf("removeUser(%q) was refused by the namespace guard: %v", name, err)
-		}
-	}
-}
-
-// TestRealGroupInspectorReadsBothDatabases drives inspectLocalGroupDatabaseFiles
-// itself. Every behavioural subtest in this file replaces it with a fake that
-// derives the whole artifacts value from lookupSystemGroup, so the real reader —
-// the one that parses /etc/group and /etc/gshadow and decides what
-// removeSameNameGroup may touch — was never exercised by any of them.
 func TestRealGroupInspectorReadsBothDatabases(t *testing.T) {
 	dir := t.TempDir()
 	oldGroup, oldGShadow := groupDatabasePath, gshadowDatabasePath

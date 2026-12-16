@@ -4,14 +4,18 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/xxvcc/linux-temp-admin/internal/expiry"
 	"github.com/xxvcc/linux-temp-admin/internal/registry"
 	"github.com/xxvcc/linux-temp-admin/internal/selfmanage"
 	"github.com/xxvcc/linux-temp-admin/internal/table"
 	"github.com/xxvcc/linux-temp-admin/internal/user"
 	"github.com/xxvcc/linux-temp-admin/internal/validate"
-	"strconv"
-	"strings"
-	"unicode/utf8"
 )
 
 // parseFlags parses fs and rejects trailing positional arguments (which the
@@ -31,10 +35,11 @@ func (a *App) status(args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(a.Err)
 	userFlag := fs.String("user", "", "")
+	seen := uniqueFlags(fs)
 	if !a.parseFlags(fs, args) {
 		return 1
 	}
-	if u := *userFlag; u != "" {
+	if u := *userFlag; seen["user"] {
 		if !validate.Username(u) {
 			a.errorf("%s", a.P.M("用户名不合法："+u, "invalid username: "+u))
 			return 1
@@ -52,12 +57,7 @@ func (a *App) status(args []string) int {
 		if !ok {
 			if found && rec.DeletionStarted {
 				a.printf("user=%s uid=%d exists=false managed=false identity=deletion-recovery-absent", rec.User, rec.UID)
-				if rec.AutoUnit != "" {
-					a.printf("auto-revoke unit=%s", rec.AutoUnit)
-				}
-				if rec.QuarantineUntil != "" {
-					a.printf("quarantine-until=%s unit=%s", rec.QuarantineUntil, rec.QuarantineUnit)
-				}
+				a.statusRegistration(rec)
 				return 0
 			}
 			a.errorf("%s", a.P.M("用户不存在："+u, "user does not exist: "+u))
@@ -95,11 +95,8 @@ func (a *App) status(args []string) int {
 		}
 		a.printf("user=%s uid=%d gid=%d home=%s shell=%s managed=%v identity=%s",
 			pw.Name, pw.UID, pw.GID, pw.Home, pw.Shell, managed, identity)
-		if found && rec.AutoUnit != "" {
-			a.printf("auto-revoke unit=%s", rec.AutoUnit)
-		}
-		if found && rec.QuarantineUntil != "" {
-			a.printf("quarantine-until=%s unit=%s", rec.QuarantineUntil, rec.QuarantineUnit)
+		if found {
+			a.statusRegistration(rec)
 		}
 		return 0
 	}
@@ -116,6 +113,71 @@ func (a *App) status(args []string) int {
 	}
 	a.printf("%s", a.usersView(recs, false))
 	return 0
+}
+
+// statusRegistration distinguishes the original request from read-only
+// observations. Drop-in presence does not prove effective login or sudo policy.
+func (a *App) statusRegistration(r registry.Record) {
+	a.printf("recorded-sudo=%s recorded-auto-delete=%s", ynStr(r.Sudo), ynStr(r.AutoRevoke))
+	sudo, sshd := "unknown", "unknown"
+	if a.Sudoers != nil && a.Sudoers.Dir != "" {
+		sudo = statusDropIn(a.Sudoers.FilePath(r.User))
+	}
+	if a.SSHD != nil && a.SSHD.Dir != "" {
+		sshd = statusDropIn(a.SSHD.FilePath(r.User))
+	}
+	a.printf("sudo-drop-in=%s sshd-drop-in=%s", sudo, sshd)
+	if r.AutoUnit != "" {
+		a.printf("recorded-auto-revoke unit=%s", r.AutoUnit)
+	}
+	if r.QuarantineUntil != "" {
+		a.printf("quarantine-until=%s unit=%s", r.QuarantineUntil, r.QuarantineUnit)
+	}
+	a.printf("expiry-task=%s finalizer-task=%s", a.statusTask(r, false), a.statusTask(r, true))
+}
+
+func statusDropIn(path string) string {
+	fi, err := os.Lstat(path)
+	switch {
+	case os.IsNotExist(err):
+		return "absent"
+	case err != nil:
+		return "unknown"
+	case !fi.Mode().IsRegular():
+		return "unexpected"
+	default:
+		return "present"
+	}
+}
+
+func (a *App) statusTask(r registry.Record, finalizer bool) string {
+	unit := r.AutoUnit
+	var deadline time.Time
+	var parseErr error
+	if finalizer {
+		unit = r.QuarantineUnit
+		deadline, parseErr = time.Parse(time.RFC3339, r.QuarantineUntil)
+	} else {
+		deadline, parseErr = expiry.ParseDisplay(r.Expires)
+	}
+	if unit == "" {
+		return "unrecorded"
+	}
+	if parseErr != nil || a.Scheduler == nil || !r.IdentityBound {
+		return "unknown"
+	}
+	verify := a.Scheduler.ValidSchedule
+	if finalizer {
+		verify = a.Scheduler.ValidQuarantine
+	}
+	valid, err := verify(r.User, r.UID, r.Generation, unit, deadline)
+	if err != nil {
+		return "unknown"
+	}
+	if !valid {
+		return "missing-or-invalid"
+	}
+	return "verified"
 }
 
 // usersTable renders the registered accounts. It is the single view of that list:
@@ -136,8 +198,8 @@ func (a *App) usersTable(rows [][]string, numbered bool) *table.Table {
 	headers := []string{
 		a.P.M("用户", "USER"),
 		a.P.M("状态", "STATE"),
-		a.P.M("SUDO", "SUDO"),
-		a.P.M("自动删除", "AUTO-DELETE"),
+		a.P.M("登记SUDO", "RECORDED SUDO"),
+		a.P.M("登记自动删除", "RECORDED AUTO-DELETE"),
 		a.P.M("到期", "EXPIRES"),
 		a.P.M("主机", "HOST"),
 		a.P.M("端口", "PORT"),
@@ -171,7 +233,7 @@ func (a *App) userCells(r registry.Record) []string {
 	case registeredRecoveryBound:
 		state = a.P.M("删除恢复（可续删）", "deletion recovery (bound retry)")
 	case registeredQuarantine:
-		state = a.P.M("已撤权，隔离待删", "access revoked; quarantined")
+		state = a.P.M("隔离待删", "quarantined; deletion pending")
 	case registeredRecoveryManual:
 		state = a.P.M("删除恢复（需人工）", "deletion recovery (manual)")
 	case registeredPending:
@@ -216,8 +278,8 @@ func (a *App) usersView(recs []registry.Record, numbered bool) string {
 
 	labels := []string{
 		a.P.M("状态", "state"),
-		"sudo",
-		a.P.M("自动删除", "auto-delete"),
+		a.P.M("登记sudo", "recorded-sudo"),
+		a.P.M("登记自动删除", "recorded-auto-delete"),
 		a.P.M("到期", "expires"),
 		a.P.M("主机", "host"),
 		a.P.M("端口", "port"),

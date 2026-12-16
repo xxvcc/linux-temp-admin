@@ -339,7 +339,7 @@ func NameInUse(name string) (bool, error) {
 		return true, nil
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && idReportsUnknownUser(name, out) {
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && !errors.Is(err, exec.ErrWaitDelay) && idReportsUnknownUser(name, out) {
 		return false, nil
 	}
 	diagnostic := strings.TrimSpace(string(out))

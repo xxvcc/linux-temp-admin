@@ -396,6 +396,32 @@ func TestRegistryLossIsDetectedFromAnyEvidenceOfPriorUse(t *testing.T) {
 			if lost != tc.wantLost || highest != tc.wantHigh {
 				t.Fatalf("InspectRegistryLoss() = %d, %v; want %d, %v", highest, lost, tc.wantHigh, tc.wantLost)
 			}
+			if !tc.wantLost {
+				if err := s.Init(); err != nil {
+					t.Fatalf("initializing fresh store: %v", err)
+				}
+				return
+			}
+			for range 2 {
+				reopened := *s
+				for _, check := range []func() error{
+					reopened.Init, reopened.CheckIntegrity,
+					func() error { _, err := reopened.List(); return err },
+					func() error { _, _, err := reopened.ReserveIdentity(2000, 2100); return err },
+					func() error { return reopened.Record(Record{User: "xxvcc-next", Port: 22}) },
+					func() error { _, err := reopened.Compact(nil); return err },
+				} {
+					if err := check(); !errors.Is(err, ErrRegistryLost) {
+						t.Fatalf("lost registry operation returned %v", err)
+					}
+				}
+				if _, err := os.Lstat(reopened.File); !os.IsNotExist(err) {
+					t.Fatalf("missing registry was recreated: %v", err)
+				}
+				if data, err := os.ReadFile(reopened.sequencePath()); err != nil || string(data) != tc.sequence {
+					t.Fatalf("allocation evidence changed: %q, %v", data, err)
+				}
+			}
 		})
 	}
 

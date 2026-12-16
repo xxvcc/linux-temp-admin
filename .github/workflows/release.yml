@@ -33,7 +33,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26.10'
+          go-version: '1.26.12'
           check-latest: false
           cache: false
 
@@ -111,7 +111,8 @@ jobs:
             GOCACHE="$root_go_root/gocache" GOMODCACHE="$root_go_root/gomodcache" \
             GOPATH="$root_go_root/gopath" GOTMPDIR="$root_go_root/gotmp" \
             go test -mod=readonly -count=1 -race -p 1 -tags integration ./...
-          test -z "$(gofmt -l .)"
+          unformatted="$(gofmt -l .)"
+          test -z "$unformatted"
           sh -n scripts/install.sh
           for script in scripts/*.sh; do
             bash -n "$script"
@@ -123,7 +124,8 @@ jobs:
           fi
           shellcheck -S warning scripts/*.sh
           git diff --exit-code
-          test -z "$(git status --porcelain --untracked-files=all)"
+          worktree_changes="$(git status --porcelain --untracked-files=all)"
+          test -z "$worktree_changes"
 
       - name: Build reproducible static binaries
         if: steps.v.outputs.go_release == 'true'

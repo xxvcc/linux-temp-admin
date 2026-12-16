@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,6 +62,25 @@ func compactOrphanHost(t *testing.T, user string) (*App, *strings.Builder, *reco
 // the task armed.
 func TestCompactKeepsTheAutoRevokeTaskWhenGrantCleanupIsUnconfirmed(t *testing.T) {
 	const user = "xxvcc-orphan1"
+
+	t.Run("sudo unlink without directory sync", func(t *testing.T) {
+		a, errb, sys := compactOrphanHost(t, user)
+		a.Sudoers = &sudoers.Manager{Dir: t.TempDir(), RemoveFile: func(path string) error {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			return errors.New("directory sync failed")
+		}}
+		if err := os.WriteFile(a.Sudoers.FilePath(user), []byte("# fixture\n"), 0o440); err != nil {
+			t.Fatal(err)
+		}
+		if rc := a.compactLocked(); rc == 0 || len(sys.cancelled) != 0 {
+			t.Fatalf("cancelled before durable removal: rc=%d units=%v err=%s", rc, sys.cancelled, errb)
+		}
+		if rc := a.compactLocked(); rc != 0 || len(sys.cancelled) == 0 {
+			t.Fatalf("retry failed: rc=%d units=%v err=%s", rc, sys.cancelled, errb)
+		}
+	})
 
 	t.Run("the grant sweep could not enumerate", func(t *testing.T) {
 		a, errb, sys := compactOrphanHost(t, user)
@@ -184,4 +204,25 @@ func TestCompactDistinguishesARemovedGrantFromASurvivingOne(t *testing.T) {
 			t.Fatalf("cancelled %v while the drop-in is still on disk; stderr=%q", sys.cancelled, errb.String())
 		}
 	})
+}
+
+func TestMissingUsedRegistryBlocksSweepStatusAndScheduledRevoke(t *testing.T) {
+	const name = "xxvcc-lost01"
+	a, _, sys := compactOrphanHost(t, name)
+	if _, _, err := a.Registry.ReserveIdentity(1200, 1300); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(a.Registry.File); err != nil {
+		t.Fatal(err)
+	}
+	if a.compactLocked() == 0 || len(sys.cancelled) != 0 {
+		t.Fatalf("swept after losing the registry: %v", sys.cancelled)
+	}
+	if a.status(nil) == 0 {
+		t.Fatal("lost registry rendered as an empty list")
+	}
+	opts := revokeOptions{username: name, yes: true, expectedUID: 1200, generation: "0123456789abcdef0123456789abcdef"}
+	if a.revokeOptionsLocked(opts) == 0 {
+		t.Fatal("lost registry classified as a stale scheduled generation")
+	}
 }

@@ -1839,6 +1839,7 @@ func TestInviteNonTTYRefusesBeforeAnyPrompt(t *testing.T) {
 // The nil Detector is the tripwire: reaching Host resolution would dereference it.
 func TestInviteRefusesBeforeAskingAnything(t *testing.T) {
 	a, _, errb := newTestApp(t, "y\nYES\n") // answers that must never be consumed
+	a.StdinIsTTY = func() bool { return true }
 	a.SSHDConfig = func(string) (*sysinfo.SSHDConfig, error) {
 		// An explicit deny: unfixable by design, so nothing the operator says matters.
 		return sysinfo.ParseSSHD("pubkeyauthentication yes\ndenyusers xxvcc-a1\n"), nil
@@ -2361,7 +2362,7 @@ func TestNoopUpgradeFailsWhenInstalledVersionCannotBeRechecked(t *testing.T) {
 	// An invalid layout makes the best-effort logger report its call without
 	// creating a root-owned audit fixture.
 	a.Audit = &audit.Logger{Dir: "relative", File: "relative/audit.log"}
-	result := a.reportNoopUpgrade(func() (string, error) {
+	result := a.reportNoopUpgrade("2.0.0", func() (string, error) {
 		return "", errors.New("injected installed-version probe failure")
 	})
 	if result.status != 1 || result.applied {
@@ -2811,8 +2812,15 @@ func TestShouldAskLangSkipsInviteThatCannotSafelyPrintCredential(t *testing.T) {
 	if shouldAskLang([]string{"invite"}, true, true, false) {
 		t.Fatal("invite with redirected stdout must reach its refusal without a language prompt")
 	}
-	if !shouldAskLang([]string{"invite", "--allow-non-tty-private-key-output"}, true, true, false) {
-		t.Fatal("the explicit non-TTY credential-output override should permit the language prompt")
+	for _, flag := range []string{"--allow-non-tty-private-key-output", "-allow-non-tty-private-key-output=1", "--allow-non-tty-private-key-output=true"} {
+		if !shouldAskLang([]string{"invite", flag}, true, true, false) {
+			t.Errorf("explicit output override %q should permit the language prompt", flag)
+		}
+	}
+	for _, flag := range []string{"--allow-non-tty-private-key-output=false", "-allow-non-tty-private-key-output=bad", "allow-non-tty-private-key-output"} {
+		if shouldAskLang([]string{"invite", flag}, true, true, false) {
+			t.Errorf("invalid or disabled output override %q should skip the language prompt", flag)
+		}
 	}
 	if !shouldAskLang(nil, true, true, false) {
 		t.Fatal("a redirected menu is not a credential-output refusal and may still ask")
@@ -2914,5 +2922,40 @@ func TestRandPasswordYieldsClearableBytes(t *testing.T) {
 		if b != 0 {
 			t.Fatalf("byte %d survived clear()", i)
 		}
+	}
+}
+
+func TestUpgradeRejectsEmptyOrAmbiguousSourcesAndConsent(t *testing.T) {
+	for _, args := range [][]string{
+		{"--url="}, {"--url-file="}, {"--url=", "--url-file="},
+		{"--url", "https://example.invalid/bin", "--url", "https://other.invalid/bin"},
+		{"--force", "--force=false"}, {"-y=false", "--yes=false"},
+	} {
+		a, out, errb := newTestApp(t, "NO\n")
+		if a.upgrade(args) != 1 || out.Len() != 0 || strings.Contains(errb.String(), "type YES") {
+			t.Errorf("invalid upgrade args reached planning: %q", args)
+		}
+	}
+}
+
+func TestUpgradeURLFileCRLFAndDerivedLimit(t *testing.T) {
+	const prefix = "https://example.invalid/"
+	full := prefix + strings.Repeat("x", 2048-len(prefix))
+	path := filepath.Join(t.TempDir(), "urls")
+	if err := os.WriteFile(path, []byte(full+"\r\n"+full+"\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readUpgradeURLFile(path); err != nil || got.binary != full || got.signature != full {
+		t.Error("two legal URL lines with CRLF rejected")
+	}
+	a, out, _ := newTestApp(t, "NO\n")
+	if a.upgrade([]string{"--url", full}) != 1 || out.Len() != 0 {
+		t.Error("generated signature URL over 2048 bytes reached confirmation")
+	}
+}
+
+func TestRejectMultipleLanguageFlags(t *testing.T) {
+	if _, _, err := extractLang([]string{"--lang=en", "status", "--lang", "zh"}); err == nil {
+		t.Error("duplicate language selection accepted")
 	}
 }

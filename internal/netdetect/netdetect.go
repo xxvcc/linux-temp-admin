@@ -65,7 +65,7 @@ func New() *Detector {
 	}
 }
 
-// fetch GETs url and returns the trimmed body (CR/LF stripped), bounded by ctx.
+// fetch GETs url and trims surrounding whitespace without joining separate lines.
 func (d *Detector) fetch(ctx context.Context, url string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -79,12 +79,17 @@ func (d *Detector) fetch(ctx context.Context, url string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("%s: status %d", url, resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 256))
+	const maxReply = 256
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
 	if err != nil {
 		return "", err
 	}
-	s := strings.NewReplacer("\r", "", "\n", "").Replace(string(b))
-	return strings.TrimSpace(s), nil
+	if len(b) > maxReply {
+		return "", fmt.Errorf("address response exceeds %d bytes", maxReply)
+	}
+	// Only strip whitespace around the address. Joining fragments across
+	// line breaks could manufacture an IP the service never returned.
+	return strings.TrimSpace(string(b)), nil
 }
 
 // LocalPublicIP tries fixed-address cloud metadata (IPv4 only; see the Detector

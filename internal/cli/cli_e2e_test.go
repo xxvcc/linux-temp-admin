@@ -36,17 +36,6 @@ const (
 	sshdNoPubkey = "pubkeyauthentication no\nauthorizedkeysfile .ssh/authorized_keys\n"
 )
 
-// fakeSched satisfies schedule.System without touching real systemd/at.
-type fakeSched struct{}
-
-func (fakeSched) HasSystemctl() bool                           { return false }
-func (fakeSched) Systemctl(...string) error                    { return nil }
-func (fakeSched) HasAt() bool                                  { return true }
-func (fakeSched) ScheduleAt(string, time.Time) (string, error) { return "1", nil }
-func (fakeSched) RemoveAtJobsFor(string) error                 { return nil }
-func (fakeSched) AtJobs() ([]schedule.AtJob, error)            { return nil, nil }
-func (fakeSched) AtDaemonReady() (bool, error)                 { return true, nil }
-
 type unavailableSched struct{}
 
 func (unavailableSched) HasSystemctl() bool        { return false }
@@ -60,18 +49,18 @@ func (unavailableSched) AtJobs() ([]schedule.AtJob, error) { return nil, nil }
 func (unavailableSched) AtDaemonReady() (bool, error)      { return false, nil }
 
 type trackingSched struct {
-	jobs           map[string]string
+	jobs           map[string]schedule.AtJob
 	next           int
 	removeErr      error
 	beforeSchedule func(string) error
 }
 
-func newTrackingSched() *trackingSched { return &trackingSched{jobs: map[string]string{}} }
+func newTrackingSched() *trackingSched { return &trackingSched{jobs: map[string]schedule.AtJob{}} }
 
 func (*trackingSched) HasSystemctl() bool        { return false }
 func (*trackingSched) Systemctl(...string) error { return nil }
 func (*trackingSched) HasAt() bool               { return true }
-func (s *trackingSched) ScheduleAt(command string, _ time.Time) (string, error) {
+func (s *trackingSched) ScheduleAt(command string, deadline time.Time) (string, error) {
 	if s.beforeSchedule != nil {
 		if err := s.beforeSchedule(command); err != nil {
 			return "", err
@@ -79,7 +68,7 @@ func (s *trackingSched) ScheduleAt(command string, _ time.Time) (string, error) 
 	}
 	s.next++
 	id := strconv.Itoa(s.next)
-	s.jobs[id] = command
+	s.jobs[id] = schedule.AtJob{ID: id, Body: command + "\n", ScheduledAt: deadline}
 	return id, nil
 }
 func (s *trackingSched) RemoveAtJobsFor(command string) error {
@@ -87,7 +76,7 @@ func (s *trackingSched) RemoveAtJobsFor(command string) error {
 		return s.removeErr
 	}
 	for id, body := range s.jobs {
-		if strings.Contains(body, command) {
+		if strings.Contains(body.Body, command) {
 			delete(s.jobs, id)
 		}
 	}
@@ -97,8 +86,8 @@ func (s *trackingSched) AtDaemonReady() (bool, error) { return true, nil }
 
 func (s *trackingSched) AtJobs() ([]schedule.AtJob, error) {
 	jobs := make([]schedule.AtJob, 0, len(s.jobs))
-	for id, body := range s.jobs {
-		jobs = append(jobs, schedule.AtJob{ID: id, Body: body})
+	for _, job := range s.jobs {
+		jobs = append(jobs, job)
 	}
 	return jobs, nil
 }
@@ -148,7 +137,7 @@ func rootDir(t *testing.T, mode os.FileMode) string {
 	return d
 }
 
-// These account-lifecycle tests isolate the scheduler with fakeSched and do not
+// These account-lifecycle tests isolate the scheduler with trackingSched and do not
 // exercise the host's personal cron/at queues. The dedicated userjobs suite owns
 // that behavior; make the isolation explicit so App's production fail-closed nil
 // checks do not turn an unrelated fixture omission into an account leak.
@@ -159,9 +148,8 @@ func TestInviteThenRevokeEndToEnd(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("requires root")
 	}
-	const username = "ltae2euser"
-	integrationtest.RequireUserAbsent(t, username, false)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, username, false) })
+	username := integrationtest.Name("ltae2euser")
+	fixture := integrationtest.RequireUserAbsent(t, username)
 
 	regDir := rootDir(t, 0o700)
 	sudoDir := rootDir(t, 0o750)
@@ -184,7 +172,7 @@ func TestInviteThenRevokeEndToEnd(t *testing.T) {
 		Sudoers: &sudoers.Manager{Dir: sudoDir, Validate: func([]byte) error { return nil }, Verify: func(string) error { return nil }},
 		Scheduler: &schedule.Scheduler{
 			SystemdDir: rootDir(t, 0o755), InstallPath: installPath,
-			UnitPrefix: config.AutoRevokeUnitPrefix, Now: now, Sys: fakeSched{},
+			UnitPrefix: config.AutoRevokeUnitPrefix, Now: now, Sys: newTrackingSched(),
 		},
 		Registry: &registry.Store{
 			Dir: regDir, File: filepath.Join(regDir, "registry.tsv"), Lock: filepath.Join(regDir, "registry.lock"),
@@ -225,6 +213,7 @@ func TestInviteThenRevokeEndToEnd(t *testing.T) {
 	}
 
 	// --- invite ---
+	app.Users.Runner = fixture.Observe(app.Users.Runner)
 	rc := app.Dispatch([]string{"invite", "--user", username, "--host", "203.0.113.5",
 		"--hours", "24", "--sudo", "--confirm-sudo", username, "--yes"})
 	if rc != 0 {
@@ -258,9 +247,7 @@ func TestInviteThenRevokeEndToEnd(t *testing.T) {
 	}
 	inviteOut := out.String()
 	for _, want := range []string{"BEGIN LINUX TEMP ADMIN INVITE", "OPENSSH PRIVATE KEY",
-		// The save-key command is kept; the SSH login command was removed from the
-		// bundle, so assert the key delivery, not a login line.
-		"cat > './" + username + ".key'", "Sudo: yes",
+		"Do not paste it into a shell", "0600", "Managed sudo: yes",
 		// The Login line is now a verdict, not a slogan: it may only claim a key
 		// login on a host whose effective sshd config was read and said yes.
 		"Login: SSH key only (verified"} {
@@ -269,7 +256,7 @@ func TestInviteThenRevokeEndToEnd(t *testing.T) {
 		}
 	}
 	// The removed sections must be gone.
-	for _, gone := range []string{"ssh -i ./", "Revoke command:", "revoke --user", "Sudo note:"} {
+	for _, gone := range []string{"cat >", "EOF_KEY", "ssh -i ./", "Revoke command:", "revoke --user", "Sudo note:"} {
 		if strings.Contains(inviteOut, gone) {
 			t.Errorf("invite output should no longer contain %q", gone)
 		}
@@ -311,11 +298,11 @@ func TestInviteRollsBackWhenAutoDeleteCannotBeScheduled(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("requires root")
 	}
-	const name = "lta-nosched1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("lta-nosched1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
 
 	a, _, _, _ := inviteApp(t)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 	a.Scheduler.Sys = unavailableSched{}
 	rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--hours", "1", "--no-sudo", "--no-fix-sshd", "--auto-revoke", "--yes"})
@@ -340,11 +327,11 @@ func TestInvitePersistsIdentityIntentBeforeScheduling(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("requires root")
 	}
-	const name = "lta-intent1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("lta-intent1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
 
 	a, _, _, _ := inviteApp(t)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 	tracker := newTrackingSched()
 	a.Scheduler.Sys = tracker
 	sawIntent := false
@@ -381,11 +368,11 @@ func TestInvitePersistsAccountIntentBeforeCredentialMutation(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("requires root")
 	}
-	const name = "lta-accountintent1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("lta-accountintent1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
 
 	a, _, _, _ := inviteApp(t)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 	probes := 0
 	sawIntent := false
 	a.SSHDConfig = func(string) (*sysinfo.SSHDConfig, error) {
@@ -434,11 +421,11 @@ func TestInviteRollsBackWhenExplicitSudoGrantFails(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("requires root")
 	}
-	const name = "lta-sudofail2"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("lta-sudofail2")
+	fixture := integrationtest.RequireUserAbsent(t, name)
 
 	a, sudoMgr, _, _ := inviteApp(t)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 	sudoMgr.Validate = func([]byte) error { return errors.New("injected sudo validation failure") }
 	rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--hours", "1", "--sudo", "--confirm-sudo", name, "--no-auto-revoke", "--yes"})
@@ -470,9 +457,8 @@ func TestInviteFixSSHDThenRevokeEndToEnd(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}
-	const username = "ltae2efix"
-	integrationtest.RequireUserAbsent(t, username, false)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, username, false) })
+	username := integrationtest.Name("ltae2efix")
+	fixture := integrationtest.RequireUserAbsent(t, username)
 
 	regDir := rootDir(t, 0o700)
 	sudoDir := rootDir(t, 0o750)
@@ -511,7 +497,7 @@ func TestInviteFixSSHDThenRevokeEndToEnd(t *testing.T) {
 		},
 		Scheduler: &schedule.Scheduler{
 			SystemdDir: rootDir(t, 0o755), InstallPath: installPath,
-			UnitPrefix: config.AutoRevokeUnitPrefix, Now: now, Sys: fakeSched{},
+			UnitPrefix: config.AutoRevokeUnitPrefix, Now: now, Sys: newTrackingSched(),
 		},
 		Registry: &registry.Store{
 			Dir: regDir, File: filepath.Join(regDir, "registry.tsv"), Lock: filepath.Join(regDir, "registry.lock"),
@@ -540,6 +526,7 @@ func TestInviteFixSSHDThenRevokeEndToEnd(t *testing.T) {
 
 	// Without --fix-sshd, a non-interactive invite must refuse and change nothing:
 	// a script must never quietly rewrite a remote host's sshd configuration.
+	app.Users.Runner = fixture.Observe(app.Users.Runner)
 	rc := app.Dispatch([]string{"invite", "--user", username, "--host", "203.0.113.5", "--hours", "24", "--yes"})
 	if rc == 0 {
 		t.Fatal("invite should refuse on a host that rejects keys when --fix-sshd was not passed")

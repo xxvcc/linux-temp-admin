@@ -360,6 +360,14 @@ func readPrivateKey(file string) (ed25519.PrivateKey, error) {
 		clear(raw)
 		return nil, fmt.Errorf("invalid private key length: %d", len(raw))
 	}
+	// Public() returns the stored public half without deriving it from the seed.
+	// Reject a corrupted private key before reporting its identity or signing.
+	derived := ed25519.NewKeyFromSeed(raw[:ed25519.SeedSize])
+	defer clear(derived)
+	if !ed25519.PrivateKey(raw).Equal(derived) {
+		clear(raw)
+		return nil, errors.New("inconsistent ed25519 private key")
+	}
 	return ed25519.PrivateKey(raw), nil
 }
 

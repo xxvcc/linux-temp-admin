@@ -223,6 +223,16 @@ func EnsureDir(path string, mode os.FileMode, uid, gid int) error {
 // directory must be root-safe and the target, if it exists, must be a regular
 // non-symlink file.
 func WriteRootFile(path string, content []byte, mode os.FileMode) error {
+	return writeRootFile(path, content, mode, false)
+}
+
+// CreateRootFile publishes a new root-owned file only if its name is still
+// vacant at commit time. Unsupported filesystems fail without overwriting.
+func CreateRootFile(path string, content []byte, mode os.FileMode) error {
+	return writeRootFile(path, content, mode, true)
+}
+
+func writeRootFile(path string, content []byte, mode os.FileMode, exclusive bool) error {
 	dirPath := filepath.Dir(path)
 	dir, err := os.OpenFile(dirPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
@@ -235,7 +245,7 @@ func WriteRootFile(path string, content []byte, mode os.FileMode) error {
 	if err := rootSafeDirectoryFD(dirPath, dir); err != nil {
 		return fmt.Errorf("unsafe target directory: %w", err)
 	}
-	return AtomicWriteFileAt(dir, filepath.Base(path), content, mode, 0, 0)
+	return atomicWriteFileAt(dir, filepath.Base(path), content, mode, 0, 0, exclusive)
 }
 
 // afterRootDirOpen is a deterministic path-swap hook used by the integration
@@ -283,6 +293,10 @@ var syncDirectory = func(dir *os.File) error { return dir.Sync() }
 // directory. openat/renameat keep every operation bound to the same directory
 // inode even if an attacker renames or replaces its pathname concurrently.
 func AtomicWriteFileAt(dir *os.File, name string, content []byte, mode os.FileMode, uid, gid int) error {
+	return atomicWriteFileAt(dir, name, content, mode, uid, gid, false)
+}
+
+func atomicWriteFileAt(dir *os.File, name string, content []byte, mode os.FileMode, uid, gid int, exclusive bool) error {
 	if dir == nil {
 		return fmt.Errorf("nil target directory")
 	}
@@ -339,7 +353,12 @@ func AtomicWriteFileAt(dir *os.File, name string, content []byte, mode os.FileMo
 	if err := requireRegularOrAbsentAt(int(dir.Fd()), name); err != nil {
 		return err
 	}
-	if err := unix.Renameat(int(dir.Fd()), tmpName, int(dir.Fd()), name); err != nil {
+	if exclusive {
+		err = unix.Renameat2(int(dir.Fd()), tmpName, int(dir.Fd()), name, unix.RENAME_NOREPLACE)
+	} else {
+		err = unix.Renameat(int(dir.Fd()), tmpName, int(dir.Fd()), name)
+	}
+	if err != nil {
 		return err
 	}
 	cleanup = false
@@ -358,6 +377,16 @@ var unlinkFileAt = unix.Unlinkat
 // it still syncs an existing parent so a retry can finish an earlier unlink
 // whose directory sync failed.
 func RemoveFile(path string) error {
+	return removeFile(path, false)
+}
+
+// SyncParentIfAbsent completes an earlier unlink whose durability is unknown.
+// Never delete an entry that appeared after the caller observed its absence.
+func SyncParentIfAbsent(path string) error {
+	return removeFile(path, true)
+}
+
+func removeFile(path string, requireAbsent bool) error {
 	dirPath := filepath.Dir(path)
 	name := filepath.Base(path)
 	if name == "" || name == "." || name == ".." || filepath.Clean(path) == dirPath {
@@ -375,6 +404,16 @@ func RemoveFile(path string) error {
 		if err := syncDirectory(dir); err != nil {
 			return &DurabilityError{Operation: "unlink", Err: err}
 		}
+		// A concurrent replacement must survive, and its presence means the
+		// caller cannot treat the grant or recovery marker as gone.
+		var current unix.Stat_t
+		err := unix.Fstatat(int(dir.Fd()), name, &current, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			return fmt.Errorf("removal target reappeared: %s", path)
+		}
+		if err != unix.ENOENT {
+			return fmt.Errorf("recheck removal target %s: %w", path, err)
+		}
 		return nil
 	}
 
@@ -384,6 +423,9 @@ func RemoveFile(path string) error {
 			return syncParent()
 		}
 		return fmt.Errorf("stat removal target %s: %w", path, err)
+	}
+	if requireAbsent {
+		return fmt.Errorf("removal target reappeared: %s", path)
 	}
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		return fmt.Errorf("refusing to unlink directory %s", path)

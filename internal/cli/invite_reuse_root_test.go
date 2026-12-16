@@ -60,7 +60,7 @@ func inviteApp(t *testing.T) (*cli.App, *sudoers.Manager, *sshdconf.Manager, str
 		Scheduler: &schedule.Scheduler{
 			SystemdDir: rootDir(t, 0o755), InstallPath: installPath,
 			UnitPrefix: config.AutoRevokeUnitPrefix, LegacyUnitPrefixes: []string{config.V1AutoRevokeUnitPrefix},
-			Now: now, Sys: fakeSched{},
+			Now: now, Sys: newTrackingSched(),
 		},
 		Registry:   &registry.Store{Dir: regDir, File: filepath.Join(regDir, "registry.tsv"), Lock: filepath.Join(regDir, "registry.lock")},
 		SSHD:       sshdMgr,
@@ -135,9 +135,9 @@ func reserveIntegrationIdentity(t *testing.T, store *registry.Store, uid int) {
 // whose removeSudoGrant failed). Then a fresh --no-sudo invite reuses the name.
 func TestInviteNoSudoDoesNotInheritAStaleGrant(t *testing.T) {
 	a, sudoMgr, sshdMgr, _ := inviteApp(t)
-	const name = "xxvcc-reuse01"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-reuse01")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	// A stale NOPASSWD grant and a stale sshd exception for a name with no account.
 	grant := sudoMgr.FilePath(name)
@@ -183,8 +183,9 @@ func TestPasswordNoSudoRevokeUsesTrailingWitnessAfterFullNameChange(t *testing.T
 				}
 			}
 			a, sudoMgr, sshdMgr, _ := inviteApp(t)
-			integrationtest.RequireUserAbsent(t, tc.username, true)
-			t.Cleanup(func() { integrationtest.CleanupUser(t, tc.username, true) })
+			tc.username = integrationtest.Name(tc.username)
+			fixture := integrationtest.RequireUserAbsent(t, tc.username)
+			a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 			passwordSSHD := "passwordauthentication yes\npubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys\n"
 			a.SSHDConfig = func(string) (*sysinfo.SSHDConfig, error) { return sysinfo.ParseSSHD(passwordSSHD), nil }
@@ -233,9 +234,9 @@ func TestPasswordNoSudoRevokeUsesTrailingWitnessAfterFullNameChange(t *testing.T
 
 func TestInviteRetriesSSHDGrantCleanupBeforeAccountRollback(t *testing.T) {
 	a, _, sshdMgr, _ := inviteApp(t)
-	const name = "xxvcc-sshretry1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-sshretry1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	// The grant reload fails. Its first removal attempt also fails, but the CLI's
 	// independent cleanup retry succeeds before account rollback frees the name.
@@ -275,9 +276,9 @@ func TestInviteRetriesSSHDGrantCleanupBeforeAccountRollback(t *testing.T) {
 
 func TestInviteRetainsAccountAndRegistryWhenLaterSSHDRemovalIsUnconfirmed(t *testing.T) {
 	a, _, sshdMgr, _ := inviteApp(t)
-	const name = "xxvcc-sshhold1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-sshhold1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	// Grant succeeds and reaches the running daemon. Scheduling then fails, forcing
 	// invite rollback; that rollback must not free the username when its removal
@@ -320,9 +321,9 @@ func TestInviteRetainsAccountAndRegistryWhenLaterSSHDRemovalIsUnconfirmed(t *tes
 
 func TestRevokeRetainsAccountAndRegistryWithoutReloadMechanism(t *testing.T) {
 	a, _, sshdMgr, _ := inviteApp(t)
-	const name = "xxvcc-sshnoreload1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-sshnoreload1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	if rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--no-sudo", "--no-auto-revoke", "--no-fix-sshd", "--yes"}); rc != 0 {
@@ -356,11 +357,10 @@ func TestRevokeRetainsAccountAndRegistryWithoutReloadMechanism(t *testing.T) {
 // name-scoped grant; chage expiry still blocks future login.
 func TestAutoRevokeSkipsWhenRegistryRowIsLost(t *testing.T) {
 	a, sudoMgr, _, installPath := inviteApp(t)
-	const name = "xxvcc-lostrow1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	name := integrationtest.Name("xxvcc-lostrow1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	grant := sudoMgr.FilePath(name)
 	if err := os.WriteFile(grant, []byte(name+" ALL=(ALL) NOPASSWD:ALL\n"), 0o440); err != nil {
@@ -404,11 +404,11 @@ func TestAutoRevokeProtectsSameUIDMarkerReplacement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, _, installPath := inviteApp(t)
 			testUID := unusedHighIntegrationUID(t)
-			integrationtest.RequireUserAbsent(t, tc.name, true)
-			t.Cleanup(func() { integrationtest.CleanupUser(t, tc.name, true) })
+			tc.name = integrationtest.Name(tc.name)
+			fixture := integrationtest.RequireUserAbsent(t, tc.name)
 			originalMarker := config.ManagedGenerationGECOSPrefix + generation
-			if out, err := exec.Command("useradd", "-m", "-u", strconv.Itoa(testUID), "-s", "/bin/bash", "-c", originalMarker, tc.name).CombinedOutput(); err != nil {
-				t.Fatalf("useradd: %v: %s", err, out)
+			if err := fixture.Add("-m", "-u", strconv.Itoa(testUID), "-s", "/bin/bash", "-c", originalMarker, tc.name); err != nil {
+				t.Fatal(err)
 			}
 			original, ok := mustExternalUserLookup(t, tc.name)
 			if !ok || original.UID != testUID {
@@ -424,11 +424,11 @@ func TestAutoRevokeProtectsSameUIDMarkerReplacement(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if out, err := exec.Command("userdel", "-r", "--", tc.name).CombinedOutput(); err != nil {
-				t.Fatalf("userdel: %v: %s", err, out)
+			if err := fixture.Remove(); err != nil {
+				t.Fatal(err)
 			}
-			if out, err := exec.Command("useradd", "-m", "-u", strconv.Itoa(original.UID), "-s", "/bin/bash", "-c", tc.replacementMarker, tc.name).CombinedOutput(); err != nil {
-				t.Fatalf("replacement useradd: %v: %s", err, out)
+			if err := fixture.Add("-m", "-u", strconv.Itoa(original.UID), "-s", "/bin/bash", "-c", tc.replacementMarker, tc.name); err != nil {
+				t.Fatal(err)
 			}
 			replacement, ok := mustExternalUserLookup(t, tc.name)
 			if !ok {
@@ -461,14 +461,11 @@ func TestAutoRevokeProtectsSameUIDMarkerReplacement(t *testing.T) {
 
 func TestLegacyIdentityRequiresDirectForceConfirmation(t *testing.T) {
 	a, _, _, installPath := inviteApp(t)
-	const (
-		name       = "ltalegacyacct1"
-		generation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	)
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	name := integrationtest.Name("ltalegacyacct1")
+	const generation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	pw, ok := mustExternalUserLookup(t, name)
 	if !ok {
@@ -528,11 +525,10 @@ func TestLegacyIdentityRequiresDirectForceConfirmation(t *testing.T) {
 
 func TestLegacyNineFieldRegistryInteractiveRevokeMigratesBeforeDeletion(t *testing.T) {
 	a, _, _, _ := inviteApp(t)
-	const name = "ltalegacyacct2"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	name := integrationtest.Name("ltalegacyacct2")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	pw, ok := mustExternalUserLookup(t, name)
 	if !ok || pw.UID < 1000 {
@@ -589,11 +585,10 @@ func TestLegacyNineFieldRegistryInteractiveRevokeMigratesBeforeDeletion(t *testi
 
 func TestAutoRevokeSkipsStaleGeneration(t *testing.T) {
 	a, sudoMgr, _, installPath := inviteApp(t)
-	const name = "xxvcc-stalegen1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	name := integrationtest.Name("xxvcc-stalegen1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	pw, ok := mustExternalUserLookup(t, name)
 	if !ok {
@@ -633,9 +628,9 @@ func TestInviteOutputFailureRollsBackAllState(t *testing.T) {
 	tracker := newTrackingSched()
 	a.Scheduler.Sys = tracker
 	a.Out = failingWriter{}
-	const name = "xxvcc-outputfail1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-outputfail1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--hours", "24", "--sudo", "--confirm-sudo", name, "--yes"})
@@ -661,9 +656,9 @@ func TestInviteOutputFailureRollsBackAllState(t *testing.T) {
 
 func TestInviteOutputFailureRetainsAccountWhenProcessCleanupIsUncertain(t *testing.T) {
 	a, _, _, _ := inviteApp(t)
-	const name = "xxvcc-outputhold1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-outputhold1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	partial := &partialFailingWriter{}
 	a.Out = partial
@@ -698,9 +693,9 @@ func TestInviteOutputFailureRetainsAccountWhenProcessCleanupIsUncertain(t *testi
 
 func TestInviteRetainsAccountWhenFailedSudoGrantCannotBeRemoved(t *testing.T) {
 	a, sudoMgr, _, _ := inviteApp(t)
-	const name = "xxvcc-sudograntfail1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-sudograntfail1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	// The preflight removal must still see an ordinary absent file. Once Grant has
 	// written the live drop-in, make both its own rollback and the CLI's independent
@@ -748,9 +743,9 @@ func TestInviteRetainsAccountWhenFailedSudoGrantCannotBeRemoved(t *testing.T) {
 func TestInviteRetainsAccountWhenLaterSudoRollbackCannotRemoveGrant(t *testing.T) {
 	a, sudoMgr, _, _ := inviteApp(t)
 	a.Scheduler.Sys = unavailableSched{}
-	const name = "xxvcc-sudolaterfail1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-sudolaterfail1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	// Grant succeeds, then scheduling fails. Fail removal only after Verify proves
 	// that the drop-in was live, so preflight remains unaffected.
@@ -795,9 +790,9 @@ func TestInviteRetainsAccountWhenLaterSudoRollbackCannotRemoveGrant(t *testing.T
 func TestInviteRetainsRegistryWhenPostDeleteMailCleanupFails(t *testing.T) {
 	a, _, _, _ := inviteApp(t)
 	a.Scheduler.Sys = unavailableSched{}
-	const name = "xxvcc-mailhold1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-mailhold1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	wantErr := errors.New("injected final mail cleanup failure")
 	mailCalls := 0
@@ -839,9 +834,9 @@ func TestRevokeSudoCleanupFailureKeepsDisabledAccountAndRecoveryState(t *testing
 	a, sudoMgr, _, _ := inviteApp(t)
 	tracker := newTrackingSched()
 	a.Scheduler.Sys = tracker
-	const name = "xxvcc-sudofail1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-sudofail1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	if rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--hours", "24", "--sudo", "--confirm-sudo", name, "--yes"}); rc != 0 {
@@ -876,9 +871,9 @@ func TestRevokeScheduleCleanupFailureReturnsNonzeroAndKeepsRegistry(t *testing.T
 	a, _, _, _ := inviteApp(t)
 	tracker := newTrackingSched()
 	a.Scheduler.Sys = tracker
-	const name = "xxvcc-schedfail1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-schedfail1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	if rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--hours", "24", "--no-sudo", "--yes"}); rc != 0 {
@@ -900,9 +895,9 @@ func TestRevokeKeepsDisabledAccountWhenProcessesCannotBeCleared(t *testing.T) {
 	a, _, _, _ := inviteApp(t)
 	tracker := newTrackingSched()
 	a.Scheduler.Sys = tracker
-	const name = "xxvcc-procfail1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-procfail1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	if rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--hours", "24", "--no-sudo", "--no-fix-sshd", "--auto-revoke", "--yes"}); rc != 0 {
@@ -940,12 +935,11 @@ func TestRevokeKeepsDisabledAccountWhenProcessesCannotBeCleared(t *testing.T) {
 // whose account is actually gone (the reuse case it targets).
 func TestInviteExistingLiveAccountDoesNotStripItsGrant(t *testing.T) {
 	a, sudoMgr, sshdMgr, _ := inviteApp(t)
-	const name = "xxvcc-live01"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-live01")
+	fixture := integrationtest.RequireUserAbsent(t, name)
 	// A live managed account with a real sudo grant and sshd exception on disk.
-	if out, err := exec.Command("useradd", "-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name).CombinedOutput(); err != nil {
-		t.Fatalf("useradd: %v: %s", err, out)
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+		t.Fatal(err)
 	}
 	grant := sudoMgr.FilePath(name)
 	mustWriteInvite(t, grant, name+" ALL=(ALL) NOPASSWD:ALL\n")
@@ -981,9 +975,9 @@ func mustWriteInvite(t *testing.T, path, content string) {
 func TestInvitePermanentWhenNoAutoRevoke(t *testing.T) {
 	a, _, _, _ := inviteApp(t)
 	out := a.Out.(*bytes.Buffer)
-	const name = "xxvcc-perm01"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-perm01")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--no-sudo", "--no-auto-revoke", "--yes", "--allow-non-tty-private-key-output"})
@@ -1033,16 +1027,16 @@ func TestInviteInteractiveDefaultsSudoOn(t *testing.T) {
 	// The default terminal flow asks for lifetime once. Explicitly select a
 	// permanent account, then confirm the summary that includes sudo.
 	a.In = strings.NewReader("never\nYES\n")
-	const name = "xxvcc-defsudo1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-defsudo1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	rc := a.Dispatch([]string{"invite", "--user", name, "--host", "203.0.113.5",
 		"--allow-non-tty-private-key-output"})
 	if rc != 0 {
 		t.Fatalf("invite rc=%d: %s", rc, a.Err.(*bytes.Buffer).String())
 	}
-	if !strings.Contains(out.String(), "Sudo: yes") {
+	if !strings.Contains(out.String(), "Managed sudo: yes") {
 		t.Errorf("interactive invite should default to sudo on: %q", out.String())
 	}
 	// It must NOT have asked the sudo question.
@@ -1081,9 +1075,9 @@ func TestInviteRollbackKeepsScheduleWhenAccountMustBeRetained(t *testing.T) {
 	a, sudoMgr, _, _ := inviteApp(t)
 	tracker := newTrackingSched()
 	a.Scheduler.Sys = tracker
-	const name = "xxvcc-schedhold1"
-	integrationtest.RequireUserAbsent(t, name, true)
-	t.Cleanup(func() { integrationtest.CleanupUser(t, name, true) })
+	name := integrationtest.Name("xxvcc-schedhold1")
+	fixture := integrationtest.RequireUserAbsent(t, name)
+	a.Users.Runner = fixture.Observe(a.Users.Runner)
 
 	expiryFailed := false
 	a.Users.Runner = expiryFailRunner{Runner: a.Users.Runner, failed: &expiryFailed}

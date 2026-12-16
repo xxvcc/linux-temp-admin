@@ -14,7 +14,7 @@ The tool lives in `cmd/` and `internal/`, and ships as a signed static Go binary
 
 ## Local Checks
 
-**Go** — requires Go 1.26.10+:
+**Go** — requires Go 1.26.12+:
 
 ```bash
 go build ./...
@@ -30,8 +30,10 @@ staticcheck -tags integration ./...
 govulncheck ./...
 ```
 
-The integration suites use fixed disposable account names and shared host account
-databases. Each command serializes package processes with `-p 1`; also run the
+Integration tests create accounts with random names and share host account
+databases. A name collision stops the test. Cleanup requires evidence of a
+successful creation in this run and a matching identity. Discard the test host
+if the fixture state is uncertain. Each command serializes packages with `-p 1`. Run the
 two commands themselves serially, never concurrently, and only on a disposable
 host. Ordinary `go test` runs must not mutate host account databases or fixed
 system paths. Root installer tests that create temporary destinations below

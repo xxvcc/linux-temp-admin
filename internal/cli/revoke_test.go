@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxvcc/linux-temp-admin/internal/audit"
 	"github.com/xxvcc/linux-temp-admin/internal/config"
 	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
 	"github.com/xxvcc/linux-temp-admin/internal/registry"
@@ -23,6 +24,31 @@ type orderedTeardownRunner struct {
 	events        *[]string
 	present       *bool
 	beforeUserdel func()
+}
+
+func TestRevokeRejectsIncompleteOrAmbiguousBinding(t *testing.T) {
+	const gen = "0123456789abcdef0123456789abcdef"
+	for _, args := range [][]string{
+		{"--expected-uid=0"}, {"--generation="}, {"--expected-uid=0", "--generation="},
+		{"--expected-uid", "1001"}, {"--generation", gen},
+		{"--expected-uid=0x3e9", "--generation", gen},
+		{"--expected-uid=1001", "--generation", gen, "--generation=", "--expected-uid=0"},
+		{"--expected-uid=1001", "--expected-uid=1002", "--generation", gen},
+		{"--user", "xxvcc-one", "--user", "xxvcc-two"},
+		{"--yes", "-y=false"},
+	} {
+		a, _, _ := newTestApp(t, "")
+		if _, ok := a.parseRevokeArgs(args); ok {
+			t.Errorf("accepted ambiguous revoke options %q", args)
+		}
+	}
+	a, _, _ := newTestApp(t, "")
+	if opts, ok := a.parseRevokeArgs([]string{"--user", "xxvcc-one", "-y"}); !ok || !opts.yes {
+		t.Fatal("valid legacy invocation rejected")
+	}
+	if opts, ok := a.parseRevokeArgs([]string{"--user", "xxvcc-one", "--expected-uid", "1001", "--generation", gen, "--yes"}); !ok || opts.expectedUID != 1001 || opts.generation != gen {
+		t.Fatal("valid bound invocation rejected")
+	}
 }
 
 type revokeTestScheduleSystem struct {
@@ -1069,6 +1095,8 @@ func TestIdentityQuarantineReconcilesCommittedRegistryDurabilityError(t *testing
 			UnitPrefix: config.AutoRevokeUnitPrefix, Now: a.Now,
 			Sys: revokeTestScheduleSystem{hasSystemctl: true},
 		}
+		dir := t.TempDir()
+		a.Audit = &audit.Logger{Dir: dir, File: filepath.Join(dir, "audit.log")}
 		return a, systemdDir
 	}
 
@@ -1082,6 +1110,10 @@ func TestIdentityQuarantineReconcilesCommittedRegistryDurabilityError(t *testing
 		}
 
 		started, err := a.beginIdentityQuarantine(rec, pw)
+		log, logErr := os.ReadFile(a.Audit.File)
+		if logErr != nil || !strings.Contains(string(log), `"result":"partial"`) || !strings.Contains(string(log), `"registry_durable":"no"`) {
+			t.Fatalf("quarantine handoff audit: %q, %v", log, logErr)
+		}
 		var durability *fsutil.DurabilityError
 		if !started || !errors.As(err, &durability) {
 			t.Fatalf("beginIdentityQuarantine = started=%v err=%v, want active quarantine plus durability warning", started, err)
@@ -1105,6 +1137,10 @@ func TestIdentityQuarantineReconcilesCommittedRegistryDurabilityError(t *testing
 		a.BeginQuarantine = func(string, int, string, time.Time, string) error { return writeErr }
 
 		started, err := a.beginIdentityQuarantine(rec, pw)
+		log, logErr := os.ReadFile(a.Audit.File)
+		if logErr != nil || !strings.Contains(string(log), `"result":"fail"`) || strings.Contains(string(log), writeErr.Error()) {
+			t.Fatalf("failed quarantine audit exposed helper output: %q, %v", log, logErr)
+		}
 		if started || !errors.Is(err, writeErr) {
 			t.Fatalf("beginIdentityQuarantine = started=%v err=%v, want cancelled pre-commit failure", started, err)
 		}
@@ -1962,6 +1998,55 @@ func TestCompactRetainsWholeRegistryWhenAbsentAccountDatabaseIsUnclean(t *testin
 	}
 }
 
+type compactWithoutAt struct{ revokeTestScheduleSystem }
+
+func (compactWithoutAt) HasAt() bool { return false }
+
+func TestCompactPreservesUnverifiedRecordedSchedule(t *testing.T) {
+	const name = "xxvcc-compact1"
+	for _, tc := range []struct {
+		unit string
+		want string
+	}{
+		{config.AutoRevokeUnitPrefix + name, "systemctl is unavailable"},
+		{"at:42", "at backend is unavailable"},
+		{"unknown-schedule", "unsupported recorded"},
+	} {
+		t.Run(tc.unit, func(t *testing.T) {
+			a, _, errb := newTestApp(t, "")
+			rec := registry.Record{User: name, UID: 1001, Port: 22, AutoRevoke: true, AutoUnit: tc.unit}
+			setTestRegistryRecord(t, a, rec)
+			a.LookupUser = func(string) (user.Passwd, bool, error) { return user.Passwd{}, false, nil }
+			a.Users = &user.Manager{
+				LookupUser:                a.LookupUser,
+				NameInUse:                 func(string) (bool, error) { return false, nil },
+				InspectSameNameGroupState: func(string) (bool, error) { return false, nil },
+				CheckSubordinateIDsAbsent: func(string, int) error { return nil },
+			}
+			a.Scheduler = &schedule.Scheduler{
+				SystemdDir: t.TempDir(), InstallPath: a.InstallPath, UnitPrefix: config.AutoRevokeUnitPrefix,
+				Sys: compactWithoutAt{},
+			}
+			if rc := a.compactLocked(); rc == 0 || !strings.Contains(errb.String(), tc.want) {
+				t.Errorf("unverified schedule: rc=%d, diagnostics=%q", rc, errb)
+			}
+			if row, found, err := a.Registry.Lookup(name); err != nil || !found || row.AutoUnit != tc.unit {
+				t.Fatalf("lost schedule evidence: found=%v unit=%q err=%v", found, row.AutoUnit, err)
+			}
+			if tc.unit == "unknown-schedule" {
+				return
+			}
+			a.Scheduler.Sys = revokeTestScheduleSystem{hasSystemctl: true}
+			if rc := a.compactLocked(); rc != 0 {
+				t.Fatalf("retry failed after restoring scheduler: %q", errb)
+			}
+			if _, found, err := a.Registry.Lookup(name); err != nil || found {
+				t.Fatalf("retry retained verified row: found=%v err=%v", found, err)
+			}
+		})
+	}
+}
+
 func TestCompactRemovesCleanAbsentAccountDatabaseRow(t *testing.T) {
 	rec := registry.Record{User: "xxvcc-compact-clean2", UID: 1001, Port: 22}
 	a, _, _ := newTestApp(t, "")
@@ -2173,10 +2258,8 @@ func TestQuarantineRegateBindsToTheCapturedIdentity(t *testing.T) {
 				t.Fatalf("honorExistingQuarantine = done:%v status:%d, want done:true status:%d\nstderr:\n%s",
 					res.done, res.status, tc.wantRC, errb.String())
 			}
-			// The gates are re-asserted either way; what is under test is what the
-			// phase does when the identity behind them no longer matches.
-			if len(runner.calls) == 0 {
-				t.Fatal("the access gates were never re-asserted")
+			if (len(runner.calls) > 0) != (tc.wantRC == 0) {
+				t.Fatalf("login mutation calls = %v, expected only for the captured identity", runner.calls)
 			}
 			if tc.wantRC == 1 && !strings.Contains(errb.String(), "identity changed") {
 				t.Fatalf("refusal did not name the identity change:\n%s", errb.String())
@@ -2245,5 +2328,185 @@ func TestDeleteAndFinalizeRefusesACorruptQuarantineDeadline(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "corrupt") {
 		t.Fatalf("refusal did not name the corrupt deadline:\n%s", errb.String())
+	}
+}
+
+func TestInterruptedPromotionRequiresExactFifthFieldAndReservedPair(t *testing.T) {
+	const generation = "0123456789abcdef0123456789abcdef"
+	base := registry.Record{User: "lta-promote", UID: 1001, Port: 22, SequentialID: true, Pending: true, IdentityBound: true, Generation: generation}
+	managed, err := user.ManagedGECOSForGeneration(generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := user.Passwd{Name: base.User, UID: base.UID, GID: base.UID, Home: "/home/" + base.User, Shell: "/bin/sh", GECOS: managed}
+	if !interruptedPromotionMatches(base, pw) || deletionRecordMatchesPasswd(base, pw) || pendingCreationRecordMatchesPasswd(base, pw) {
+		t.Fatal("interrupted promotion escaped the dedicated recovery gate")
+	}
+	a, _, _ := newTestApp(t, "")
+	a.LookupUser = func(string) (user.Passwd, bool, error) {
+		changed := pw
+		changed.GECOS = "changed" + managed
+		return changed, true, nil
+	}
+	tx := revokeTransaction{app: a, username: base.User, rec: base, pw: pw, registered: true, pendingRecovery: true}
+	if res := tx.revalidateAndPrepareDeletion(); !res.done || res.status == 0 || tx.pw != pw {
+		t.Fatal("accepted a changed passwd snapshot during interrupted promotion recovery")
+	}
+	for _, change := range []func(*registry.Record, *user.Passwd){
+		func(r *registry.Record, _ *user.Passwd) { r.Pending = false },
+		func(r *registry.Record, _ *user.Passwd) { r.SequentialID = false },
+		func(r *registry.Record, _ *user.Passwd) { r.IdentityBound = false },
+		func(r *registry.Record, _ *user.Passwd) { r.UID = 0 },
+		func(r *registry.Record, _ *user.Passwd) { r.DeletionStarted = true },
+		func(r *registry.Record, _ *user.Passwd) { r.AutoUnit = "at:4" },
+		func(_ *registry.Record, p *user.Passwd) { p.GID++ },
+		func(_ *registry.Record, p *user.Passwd) { p.UID++ },
+		func(_ *registry.Record, p *user.Passwd) { p.Home = "/srv/unverified" },
+		func(_ *registry.Record, p *user.Passwd) { p.Shell = "" },
+		func(_ *registry.Record, p *user.Passwd) { p.GECOS = "name" + managed },
+		func(_ *registry.Record, p *user.Passwd) { p.GECOS = config.ManagedGenerationGECOSPrefix + generation },
+		func(_ *registry.Record, p *user.Passwd) { p.GECOS = ",,,,lta-m=" + strings.Repeat("f", 32) },
+	} {
+		r, p := base, pw
+		change(&r, &p)
+		if interruptedPromotionMatches(r, p) {
+			t.Fatalf("unsafe promotion: %+v %+v", r, p)
+		}
+	}
+}
+
+func TestInterruptedPromotionRollbackAndRestart(t *testing.T) {
+	const generation = "0123456789abcdef0123456789abcdef"
+	r := registry.Record{User: "lta-promote", UID: 1001, Port: 22, SequentialID: true, Pending: true, IdentityBound: true, Generation: generation}
+	managed, err := user.ManagedGECOSForGeneration(generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := user.Passwd{Name: r.User, UID: r.UID, GID: r.UID, Home: "/home/" + r.User, Shell: "/bin/sh", GECOS: managed}
+	for _, tc := range []string{"usermod reported failure", "registry commit failed", "restart interactive", "no private group", "unattended job", "marker still pending"} {
+		t.Run(tc, func(t *testing.T) {
+			current := pw
+			pending := pw
+			pending.GECOS = ",,,," + config.PendingGenerationGECOSWitnessPrefix + r.Generation
+			if tc == "marker still pending" {
+				current = pending
+			}
+			a, _, errb := newTestApp(t, "")
+			setTestRegistryRecord(t, a, r)
+			fresh := &registry.Store{Dir: a.Registry.Dir, File: a.Registry.File, Lock: a.Registry.Lock}
+			if err := fresh.Init(); err != nil {
+				t.Fatal(err)
+			}
+			a.Registry = fresh
+			ordered, events, present := newOrderedTeardownApp(t, current, 0, nil)
+			a.Users = ordered.Users
+			a.LookupUser = ordered.LookupUser
+			a.HostOperations = ordered.HostOperations
+			a.Scheduler = &schedule.Scheduler{SystemdDir: t.TempDir(), InstallPath: a.InstallPath, UnitPrefix: config.AutoRevokeUnitPrefix, Sys: revokeTestScheduleSystem{}}
+			a.Users.InspectPrivateGroupState = func(name string, gid int, live bool) (bool, error) {
+				if name != r.User || gid != r.UID {
+					t.Fatalf("wrong private group %q:%d", name, gid)
+				}
+				return live && tc != "no private group", nil
+			}
+			a.Users.Runner.(*orderedTeardownRunner).beforeUserdel = func() {
+				got, ok, err := a.Registry.Lookup(r.User)
+				if err != nil || !ok || !got.DeletionStarted || got.Pending || got.UID != r.UID || !got.SequentialID {
+					t.Fatalf("missing recovery witness: %+v, %v", got, err)
+				}
+				if tc != "marker still pending" && (!got.IdentityBound || got.Generation != generation) {
+					t.Fatal("managed generation was lost during rollback")
+				}
+			}
+			switch tc {
+			case "usermod reported failure", "marker still pending":
+				if err := a.rollbackInviteAccount(r.User, r, pending, true, false); err != nil {
+					t.Fatal(err)
+				}
+			case "registry commit failed":
+				if err := a.rollbackInviteAccount(r.User, r, current, true, false); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				opts := revokeOptions{username: r.User, manualInvocation: true, force: true, liveConfirmed: true, confirmedIdentity: &revokeIdentitySnapshot{registered: true, record: r, passwd: current}}
+				a.StdinIsTTY = func() bool { return true }
+				if tc == "unattended job" {
+					opts = revokeOptions{username: r.User, yes: true, generation: r.Generation, expectedUID: r.UID}
+				}
+				rc := a.revokeOptionsLocked(opts)
+				if tc != "restart interactive" {
+					if rc == 0 || !*present || len(*events) > 0 {
+						t.Fatalf("unsafe recovery: rc=%d events=%v", rc, *events)
+					}
+					return
+				}
+				if rc != 0 {
+					t.Fatalf("interactive restart rc=%d: %s", rc, errb.String())
+				}
+			}
+			if *present {
+				t.Fatalf("rollback left the original account: %v", *events)
+			}
+		})
+	}
+}
+
+func TestQuarantineChecksIdentityAfterCommandVerificationAndDisable(t *testing.T) {
+	for _, phase := range []string{"before", "after"} {
+		t.Run(phase, func(t *testing.T) {
+			pw := user.Passwd{Name: "lta-quarantine", UID: 1001, GID: 1001, Home: "/home/lta-quarantine", Shell: "/bin/sh"}
+			r := registry.Record{User: pw.Name, UID: pw.UID, Port: 22, IdentityBound: true, Generation: strings.Repeat("a", 32)}
+			a, _, _ := newTestApp(t, "")
+			runner := &revokeRunner{}
+			a.Users = &user.Manager{Runner: runner}
+			a.Scheduler = &schedule.Scheduler{Sys: systemctlSched{}}
+			verified := false
+			a.EnsureScheduledCommand = func() error { verified = true; return nil }
+			a.LookupUser = func(string) (user.Passwd, bool, error) {
+				if !verified {
+					t.Fatal("precheck happened before command verification")
+				}
+				cur := pw
+				if phase == "before" || len(runner.calls) > 0 {
+					cur.UID++
+				}
+				return cur, true, nil
+			}
+			started, err := a.beginIdentityQuarantine(r, pw)
+			if started || !errors.Is(err, errQuarantineLoginStillOpen) || (len(runner.calls) == 0) != (phase == "before") {
+				t.Fatalf("started=%v err=%v calls=%v", started, err, runner.calls)
+			}
+		})
+	}
+}
+
+func TestQuarantineStatusSeparatesRequestFromCurrentArtifacts(t *testing.T) {
+	a, out, _ := newTestApp(t, "")
+	const name = "lta-quarantine"
+	r := registry.Record{User: name, UID: 1001, Port: 22, Generation: strings.Repeat("a", 32), IdentityBound: true, Sudo: true, AutoRevoke: true, AutoUnit: config.AutoRevokeUnitPrefix + name, Expires: "2099-07-08 12:00:00 UTC", DeletionStarted: true, QuarantineUnit: config.QuarantineUnitPrefix + name, QuarantineUntil: "2099-07-08T12:03:00Z"}
+	setTestRegistryRecord(t, a, r)
+	a.Sudoers = &sudoers.Manager{Dir: t.TempDir()}
+	a.SSHD = &sshdconf.Manager{Dir: t.TempDir()}
+	if err := os.WriteFile(a.SSHD.FilePath(name), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.Scheduler = &schedule.Scheduler{SystemdDir: t.TempDir(), UnitPrefix: config.AutoRevokeUnitPrefix, Sys: revokeTestScheduleSystem{}}
+	a.LookupUser = func(string) (user.Passwd, bool, error) {
+		return user.Passwd{Name: name, UID: 1001, GID: 1001, GECOS: ",,,," + config.ManagedGenerationGECOSWitnessPrefix + r.Generation, Home: "/home/" + name, Shell: "/bin/sh"}, true, nil
+	}
+	if a.status([]string{"--user", name}) != 0 {
+		t.Fatal(out.String())
+	}
+	for _, want := range []string{"identity=quarantined", "recorded-sudo=yes recorded-auto-delete=yes", "sudo-drop-in=absent sshd-drop-in=present", "expiry-task=missing-or-invalid finalizer-task=missing-or-invalid"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %q", want, out.String())
+		}
+	}
+	for _, width := range []int{0, 40} {
+		a.TerminalWidth = func() int { return width }
+		view := strings.ToLower(a.usersView([]registry.Record{r}, false))
+		if !strings.Contains(view, "recorded") || strings.Contains(view, "access revoked") {
+			t.Fatalf("ambiguous registration: %q", view)
+		}
 	}
 }

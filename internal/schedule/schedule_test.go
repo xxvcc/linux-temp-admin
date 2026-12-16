@@ -13,21 +13,36 @@ import (
 )
 
 type fakeSystem struct {
-	hasSystemctl bool
-	hasAt        bool
-	calls        [][]string
-	atCommand    string
-	atDeadline   time.Time
-	atID         string
-	removedFor   []string
-	atJobs       []AtJob
-	loadedUnits  []string
-	removeAtErr  error
-	atJobsErr    error
-	loadedErr    error
-	systemctlErr func(args ...string) error
-	atdStopped   bool
-	atdProbeErr  error
+	hasSystemctl  bool
+	hasAt         bool
+	calls         [][]string
+	atCommand     string
+	atDeadline    time.Time
+	atID          string
+	removedFor    []string
+	atJobs        []AtJob
+	loadedUnits   []string
+	removeAtErr   error
+	atJobsErr     error
+	loadedErr     error
+	systemctlErr  func(args ...string) error
+	dropSubmitted bool
+	atdStopped    bool
+	atdProbeErr   error
+}
+
+func TestRemoveMissingUnitRechecksParentOnRetry(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(t.TempDir(), "units")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := removeIfNotSymlink(filepath.Join(link, "absent.timer")); removed || err == nil {
+		t.Fatalf("missing file bypassed parent checks: removed=%v err=%v", removed, err)
+	}
+	if removed, err := removeIfNotSymlink(filepath.Join(dir, "absent.timer")); removed || err != nil {
+		t.Fatalf("retry in ordinary directory: removed=%v err=%v", removed, err)
+	}
 }
 
 func (f *fakeSystem) HasSystemctl() bool { return f.hasSystemctl }
@@ -41,6 +56,9 @@ func (f *fakeSystem) Systemctl(args ...string) error {
 }
 func (f *fakeSystem) ScheduleAt(command string, deadline time.Time) (string, error) {
 	f.atCommand, f.atDeadline = command, deadline
+	if !f.dropSubmitted {
+		f.atJobs = append(f.atJobs, AtJob{ID: f.atID, Body: command + "\n", ScheduledAt: deadline})
+	}
 	return f.atID, nil
 }
 
@@ -122,8 +140,8 @@ func TestScheduleFallsBackToAt(t *testing.T) {
 	if sys.atCommand != s.RevokeCommand("xxvcc-a1", 1001, "0123456789abcdef0123456789abcdef") || !sys.atDeadline.Equal(deadline) {
 		t.Errorf("ScheduleAt got %q, %s; want deadline %s", sys.atCommand, sys.atDeadline, deadline)
 	}
-	// The queued command carries --force --confirm-force so a lost registry row at
-	// expiry cannot make the unattended revoke refuse the account.
+	// The flags are kept for compatibility. Removal still requires the exact
+	// UID and generation in a trusted registry row.
 	if !strings.Contains(sys.atCommand, "--force --confirm-force xxvcc-a1") {
 		t.Errorf("at command lacks the force tokens: %q", sys.atCommand)
 	}
@@ -208,7 +226,7 @@ func TestScheduleRejectsInvalidAtJobIDAndSweepsKnownJobs(t *testing.T) {
 			if _, err := s.Schedule("xxvcc-a1", 1001, testGeneration, deadlineAfter(s, 6)); err == nil || !strings.Contains(err.Error(), "invalid job id") {
 				t.Fatalf("Schedule invalid id %q error = %v", id, err)
 			}
-			if len(sys.removedFor) != 1 || sys.removedFor[0] != s.revokeAtNeedle("xxvcc-a1") {
+			if len(sys.removedFor) != 1 || sys.removedFor[0] != sys.atCommand {
 				t.Fatalf("invalid-id cleanup selectors = %v", sys.removedFor)
 			}
 		})
@@ -989,5 +1007,73 @@ func TestAtFallbackFailureNamesOnlyWhatThisHostIsMissing(t *testing.T) {
 				t.Fatalf("error = %v, want it not to blame %q on a host that has it", err, tc.notWant)
 			}
 		})
+	}
+}
+
+func TestScheduleRejectsUnverifiableAtSubmission(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		system fakeSystem
+	}{
+		{"missing", fakeSystem{dropSubmitted: true}},
+		{"inventory failed", fakeSystem{atJobsErr: errors.New("atq unavailable")}},
+		{"backend no longer ready", fakeSystem{atdStopped: true}},
+		{"reused id", fakeSystem{dropSubmitted: true, atJobs: []AtJob{{ID: "42", OwnerUID: 2000, Body: "unrelated"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sys := &tc.system
+			sys.hasAt, sys.atID = true, "42"
+			s := newScheduler(t.TempDir(), sys)
+			unit, err := s.Schedule("xxvcc-a1", 1001, testGeneration, deadlineAfter(s, 1))
+			if err == nil || unit != "" || !strings.Contains(err.Error(), "verify scheduled at job") {
+				t.Fatalf("unit=%q err=%v", unit, err)
+			}
+			if len(sys.removedFor) != 1 || sys.removedFor[0] != s.RevokeCommand("xxvcc-a1", 1001, testGeneration) {
+				t.Fatalf("rollback must be for this exact generation: %v", sys.removedFor)
+			}
+		})
+	}
+}
+
+func TestScheduleRequiresActivePersistentTimerBeforeHandoff(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root-owned fixtures")
+	}
+	for _, kind := range []string{"expiry", "quarantine"} {
+		for _, failure := range []string{"is-enabled", "is-active", "changed content"} {
+			t.Run(kind+"/"+failure, func(t *testing.T) {
+				sys := &fakeSystem{hasSystemctl: true}
+				s := newScheduler(t.TempDir(), sys)
+				call, prefix := s.Schedule, s.UnitPrefix
+				if kind == "quarantine" {
+					call, prefix = s.ScheduleQuarantine, config.QuarantineUnitPrefix
+				}
+				unit := prefix + "xxvcc-a1"
+				sys.systemctlErr = func(args ...string) error {
+					if args[0] == failure {
+						return errors.New("cannot confirm timer")
+					}
+					if args[0] == "enable" && failure == "changed content" {
+						if err := os.WriteFile(filepath.Join(s.SystemdDir, unit+".service"), []byte("unrelated"), 0644); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return nil
+				}
+				got, err := call("xxvcc-a1", 1001, testGeneration, deadlineAfter(s, 1))
+				if err == nil || got != "" || !strings.Contains(err.Error(), "verify scheduled timer") {
+					t.Fatalf("unit=%q err=%v", got, err)
+				}
+				calls := strings.Join(joinedSystemctlCalls(sys.calls), "|")
+				if !strings.Contains(calls, "disable --now "+unit+".timer") || len(sys.removedFor) != 0 {
+					t.Fatalf("rollback: %s %v", calls, sys.removedFor)
+				}
+				for _, suffix := range []string{".timer", ".service"} {
+					if _, err := os.Lstat(filepath.Join(s.SystemdDir, unit+suffix)); !os.IsNotExist(err) {
+						t.Fatalf("%s survived: %v", suffix, err)
+					}
+				}
+			})
+		}
 	}
 }

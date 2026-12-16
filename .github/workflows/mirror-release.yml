@@ -284,7 +284,7 @@ jobs:
           if not data.endswith(b"\n") or b"\x00" in data:
               raise SystemExit("SHA256SUMS is not canonical text")
           try:
-              lines = data.decode("ascii").splitlines()
+              lines = data[:-1].decode("ascii").split("\n")
           except UnicodeDecodeError as exc:
               raise SystemExit("SHA256SUMS is not ASCII") from exc
           parsed = []

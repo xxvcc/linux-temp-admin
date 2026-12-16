@@ -3,10 +3,11 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"strings"
+
 	"github.com/xxvcc/linux-temp-admin/internal/buildinfo"
 	"github.com/xxvcc/linux-temp-admin/internal/selfmanage"
 	"github.com/xxvcc/linux-temp-admin/internal/version"
-	"strings"
 )
 
 // ensureStableInstalled makes sure the binary at InstallPath can actually carry
@@ -21,8 +22,9 @@ import (
 // running a freshly built binary from their home directory), so it is not an
 // edge case.
 //
-// An older binary is therefore replaced by this one. A newer or equal one is
-// left alone. An installed command that cannot be safely identified aborts the
+// A release may refresh an older release. Development builds may only
+// reuse identical bytes or make a first installation.
+// An installed command that cannot be safely identified aborts the
 // invite, because executing or overwriting an untrusted root path is unsafe.
 func (a *App) ensureStableInstalled() error {
 	if a.Selfmanage == nil {
@@ -35,17 +37,9 @@ func (a *App) ensureStableInstalled() error {
 	hadInstalledBinary := versionErr == nil
 	if versionErr == nil {
 		if strings.HasSuffix(buildinfo.Version, "-dev") {
-			// A development build is not ordered against releases. Install these exact
-			// bytes so its scheduled cleanup always runs the code creating the account.
-			//
-			// Say so. This replaces the signed release at a shared root path that every
-			// other account's auto-revoke timer already points at, and it used to happen
-			// with no line on screen and no audit record.
-			a.warnf("%s", fmt.Sprintf(a.P.M(
-				"当前运行的是开发构建 %s，将用它覆盖已安装的 %s（路径 %s）：该路径上的稳定命令由其他账号的自动撤销任务共用。",
-				"this is development build %s and it will replace the installed %s at %s: that stable command is shared by every other account's auto-revoke task."),
-				buildinfo.Version, installed, a.InstallPath))
-			force = true
+			// Even two development builds with the same version may be different.
+			// Require a separate, explicit install for all content replacements.
+			return a.checkDevelopmentCommand(installed)
 		} else if !version.Greater(buildinfo.Version, installed) {
 			return nil
 		} else {
@@ -93,4 +87,38 @@ func (a *App) ensureStableInstalled() error {
 		return fmt.Errorf("installed command reports %s, want %s", installed, buildinfo.Version)
 	}
 	return nil
+}
+
+// checkDevelopmentCommand runs once before an invite mutates the host and
+// again under the lifecycle lock when preparing a scheduled action. A revoke
+// that cannot safely hand off to the installed binary uses synchronous cleanup.
+func (a *App) checkDevelopmentCommand(installed string) error {
+	bin, err := a.readRunningBinary()
+	if err != nil {
+		return err
+	}
+	same, err := a.Selfmanage.MatchesInstalled(bin)
+	if err != nil {
+		return err
+	}
+	if installed != buildinfo.Version || !same {
+		return fmt.Errorf(a.P.M(
+			"开发构建 %s 拒绝替换 %s 上的 %s，该命令由所有撤销任务共用。请使用已安装版本，或在隔离测试机上单独确认执行 install --force",
+			"development build %s refuses to replace %s (installed %s), shared by all revoke tasks. Use the installed command or explicitly run install --force on an isolated test host"), buildinfo.Version, a.InstallPath, installed)
+	}
+	return nil
+}
+
+func (a *App) preflightDevelopmentCommand() error {
+	if !strings.HasSuffix(buildinfo.Version, "-dev") || a.Selfmanage == nil {
+		return nil
+	}
+	installed, err := a.Selfmanage.InstalledVersion()
+	if errors.Is(err, selfmanage.ErrNotInstalled) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return a.checkDevelopmentCommand(installed)
 }

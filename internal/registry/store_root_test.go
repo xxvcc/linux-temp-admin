@@ -366,7 +366,7 @@ func TestReserveIdentityRevalidatesV5RegistryAndSequenceUnderLock(t *testing.T) 
 			legacyMutationRow(4, rec.User, rec.UID, generation, false, true, false),
 		}, sequence: validSequence, wantError: "requires an existing valid v5 registry"},
 		{name: "unsupported registry header", header: "# linux-temp-admin registry v99", sequence: validSequence, wantError: "header is missing or unsupported"},
-		{name: "missing registry", header: registry.Header, sequence: validSequence, removeRegistry: true, wantError: "requires an existing valid v5 registry"},
+		{name: "missing registry", header: registry.Header, sequence: validSequence, removeRegistry: true, wantError: registry.ErrRegistryLost.Error()},
 	}
 
 	for _, tc := range tests {
@@ -1356,18 +1356,7 @@ func TestBeginDeletionUIDOnlyAdvanceRejectsInvalidSequenceState(t *testing.T) {
 	}
 }
 
-// TestInitReportsARecreatedRegistryWhoseSequenceProvesPriorUse covers the mirror
-// of the state this package already treats as corruption. A v5 header with no
-// sequence fails closed and has recover-identity-sequence to repair it; a
-// sequence that records allocations with no registry data file was silently
-// accepted as a fresh install, publishing an empty registry in which every
-// account this tool created has lost the row that proves it owns them.
-//
-// Init cannot fail closed here without taking doctor and uninstall down with it,
-// so it records the condition and doctor reports it. Only Init can observe the
-// absence: once it recreates the file, an empty registry satisfies every
-// sequence invariant trivially.
-func TestInitReportsARecreatedRegistryWhoseSequenceProvesPriorUse(t *testing.T) {
+func TestInitRefusesToRecreateRegistryWhoseSequenceProvesPriorUse(t *testing.T) {
 	s := newStore(t)
 	if highest, lost, err := s.InspectRegistryLoss(); err != nil || lost || highest != 0 {
 		t.Fatalf("fresh store registry loss = (%d, %v, %v), want no loss", highest, lost, err)
@@ -1382,17 +1371,20 @@ func TestInitReportsARecreatedRegistryWhoseSequenceProvesPriorUse(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	reopened := &registry.Store{Dir: s.Dir, File: s.File, Lock: s.Lock, Now: s.Now}
-	if err := reopened.Init(); err != nil {
-		t.Fatalf("Init on the surviving state directory: %v", err)
-	}
-	if highest, lost, err := reopened.InspectRegistryLoss(); err != nil || !lost || highest != 1500 {
-		t.Fatalf("recreated registry loss = (%d, %v, %v), want loss with surviving high-water mark 1500", highest, lost, err)
-	}
-	// The row really is gone, which is what makes the report necessary rather than
-	// merely informative.
-	if _, found, err := reopened.Lookup("xxvcc-lost1"); err != nil || found {
-		t.Fatalf("Lookup after the loss: found=%v err=%v, want the row to be gone", found, err)
+	for range 2 {
+		reopened := &registry.Store{Dir: s.Dir, File: s.File, Lock: s.Lock, Now: s.Now}
+		if err := reopened.Init(); !errors.Is(err, registry.ErrRegistryLost) {
+			t.Fatalf("Init on the surviving state directory: %v", err)
+		}
+		if highest, lost, err := reopened.InspectRegistryLoss(); err != nil || !lost || highest != 1500 {
+			t.Fatalf("loss after Init = (%d, %v, %v), want loss with surviving high-water mark 1500", highest, lost, err)
+		}
+		if _, found, err := reopened.Lookup("xxvcc-lost1"); !errors.Is(err, registry.ErrRegistryLost) || found {
+			t.Fatalf("Lookup after the loss: found=%v err=%v", found, err)
+		}
+		if _, err := os.Lstat(s.File); !os.IsNotExist(err) {
+			t.Fatalf("Init hid the registry loss: %v", err)
+		}
 	}
 }
 

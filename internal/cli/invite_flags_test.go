@@ -119,3 +119,124 @@ func TestRolledBackInviteLeavesNoCredentialBytesInMemory(t *testing.T) {
 		}
 	}
 }
+
+func TestInviteAbortsIfPasswordGeneratorFails(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("Registry.Init requires root")
+	}
+	for _, partial := range [][]byte{nil, []byte("partial")} {
+		a, out, _ := newTestApp(t, "")
+		called := false
+		a.RandPassword = func(int) ([]byte, error) {
+			called = true
+			if len(partial) != 0 {
+				return partial, errors.New("injected random source failure")
+			}
+			return nil, nil
+		}
+		a.RandHex = func(int) (string, error) {
+			t.Fatal("continued to identity generation after password failure")
+			return "", nil
+		}
+		if a.runInvite(invitePlan{username: "lta-test", login: loginPlan{password: true}}) == 0 || !called || out.Len() != 0 {
+			t.Fatal("password generation did not fail before delivery")
+		}
+		for _, b := range partial {
+			if b != 0 {
+				t.Fatal("partial password was not cleared")
+			}
+		}
+	}
+}
+
+func TestInviteSudoPlanningRequiresIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tty   bool
+		flags []string
+		want  string
+	}{
+		{"interactive default", true, nil, "yes"},
+		{"explicit false", true, []string{"--sudo=false"}, "no"},
+		{"explicit zero", true, []string{"--sudo=0"}, "no"},
+		{"alias false", true, []string{"--nopasswd-sudo=FALSE"}, "no"},
+		{"negative flag", true, []string{"--no-sudo"}, "no"},
+		{"piped default", false, nil, "no"},
+		{"piped grant", false, []string{"--sudo", "--confirm-sudo", "lta-plan"}, "yes"},
+		{"piped alias grant", false, []string{"--nopasswd-sudo", "--confirm-sudo=lta-plan"}, "yes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Stop at the confirmation before any mutation.
+			a, out, errb := invitePlanningApp(t, "NO\n", tc.tty)
+			args := append([]string{"--user", "lta-plan", "--host", "192.0.2.1", "--port", "22", "--auto-revoke", "--hours", "2"}, tc.flags...)
+			if rc := a.invite(args); rc != 0 || !strings.Contains(out.String(), "managed-sudo="+tc.want) {
+				t.Fatalf("invite planning rc=%d, output=%q, diagnostic=%q", rc, out.String(), errb.String())
+			}
+			if _, err := os.Stat(a.Registry.File); !os.IsNotExist(err) {
+				t.Fatalf("cancelled invite changed registry: %v", err)
+			}
+		})
+	}
+}
+
+func TestInviteRejectsDuplicateOrAmbiguousOptions(t *testing.T) {
+	for _, args := range [][]string{
+		{"--sudo", "--sudo"}, {"--sudo=false", "--sudo"}, {"--sudo", "--no-sudo"},
+		{"--no-sudo", "--sudo=false"}, {"--nopasswd-sudo=false", "--sudo"},
+		{"--no-sudo=false"}, {"--no-auto-revoke=0"}, {"--no-fix-sshd=f"}, {"--no-install-deps=false"},
+		{"--yes", "-y"}, {"--user", "one", "--user", "two"}, {"--port=22", "-port=23"},
+		{"--host", "example.com", "--host=other.example.com"}, {"--fix-sshd", "--fix-sshd=false"},
+		{"--install-deps", "--no-install-deps"}, {"--auto-revoke", "--no-auto-revoke"},
+		{"--no-sudo", "--confirm-sudo", "one"}, {"--sudo", "--user", "one", "--confirm-sudo", "two"},
+	} {
+		a, _, errb := newTestApp(t, "")
+		if _, ok := a.parseInviteOptions(args); ok || errb.Len() == 0 {
+			t.Errorf("unsafe invite flags accepted or no diagnostic for %q", args)
+		}
+	}
+	a, _, errb := newTestApp(t, "")
+	opts, ok := a.parseInviteOptions([]string{"--auto-revoke=false", "--fix-sshd=0", "--install-deps=false"})
+	if !ok || opts.autoRevoke != "no" || opts.fixSSHD != "no" || !opts.noInstallDeps {
+		t.Fatalf("explicit opt-outs lost: %+v (%s)", opts, errb.String())
+	}
+}
+
+func TestInvitePipedSudoRequiresExplicitHostAndNamedConsent(t *testing.T) {
+	for _, flags := range [][]string{
+		{"--user", "lta-plan", "--sudo", "--confirm-sudo", "lta-plan"},
+		{"--host", "192.0.2.1", "--user", "lta-plan", "--sudo"},
+		{"--host", "192.0.2.1", "--user", "lta-plan", "--nopasswd-sudo"},
+		{"--host", "192.0.2.1", "--user", "lta-plan", "--sudo", "--yes"},
+		{"--host", "192.0.2.1", "--user", "lta-plan", "--sudo", "--yes=false"},
+	} {
+		a, out, errb := invitePlanningApp(t, "YES\n", false)
+		if a.invite(flags) != 1 || out.Len() > 0 || !strings.Contains(errb.String(), "requires") {
+			t.Errorf("unconfirmed flags %q reached planning: %q %q", flags, out.String(), errb.String())
+		}
+	}
+}
+
+func TestInviteUsesDecimalPortAndLifetime(t *testing.T) {
+	a, _, _ := newTestApp(t, "")
+	opt, ok := a.parseInviteOptions([]string{"--port", "022", "--hours=010"})
+	if !ok || opt.port != 22 || opt.hours != 10 {
+		t.Errorf("got port=%d hours=%d, wanted decimal 22 and 10", opt.port, opt.hours)
+	}
+	for _, arg := range []string{"--hours=0x10", "--hours=1_0", "--port=0b10110", "--host=", "--user="} {
+		if _, ok := a.parseInviteOptions([]string{arg}); ok {
+			t.Errorf("accepted %s", arg)
+		}
+	}
+}
+
+func TestNewInvitationDoesNotInheritReplacementWarning(t *testing.T) {
+	a, _, errb := newTestApp(t, "")
+	a.stableCommandReplaced = true
+	tx := newInviteTransaction(a, invitePlan{username: "ops-new"})
+	if err := tx.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(errb.String(), "already replaced") {
+		t.Error("rollback attributed an earlier replacement to this account")
+	}
+}

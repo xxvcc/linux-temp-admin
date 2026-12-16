@@ -301,7 +301,8 @@ exec {trusted_signer_fd}<"$LTA_TRUSTED_SIGNER"
 trusted_signer="/proc/$$/fd/${trusted_signer_fd}"
 [[ -f "$trusted_signer" && -x "$trusted_signer" ]] \
   || { echo "trusted verifier descriptor is not an executable regular file" >&2; exit 1; }
-read -r trusted_signer_uid trusted_signer_mode < <(local_with_timeout stat -Lc '%u %a' -- "$trusted_signer")
+trusted_signer_metadata="$(local_with_timeout stat -Lc '%u %a' -- "$trusted_signer")"
+read -r trusted_signer_uid trusted_signer_mode <<<"$trusted_signer_metadata"
 [[ "$trusted_signer_uid" == 0 || "$trusted_signer_uid" == "$EUID" ]] \
   || { echo "trusted verifier is owned by an unexpected uid" >&2; exit 1; }
 if [[ ! "$trusted_signer_mode" =~ ^[0-7]{3}$ ]] \
@@ -309,12 +310,14 @@ if [[ ! "$trusted_signer_mode" =~ ^[0-7]{3}$ ]] \
   echo "trusted verifier has unsafe group/world-write or special mode bits" >&2
   exit 1
 fi
-[[ "$(timeout -k 5 "$LOCAL_COMMAND_TIMEOUT_SECONDS" sha256sum "$trusted_signer" | awk '{print $1}')" == "$LTA_TRUSTED_SIGNER_SHA256" ]] \
+trusted_signer_hash="$(timeout -k 5 "$LOCAL_COMMAND_TIMEOUT_SECONDS" sha256sum "$trusted_signer" | awk '{print $1}')"
+[[ "$trusted_signer_hash" == "$LTA_TRUSTED_SIGNER_SHA256" ]] \
   || { echo "trusted verifier hash mismatch" >&2; exit 1; }
 signer_with_timeout() {
   timeout -k 5 "$SIGNER_TIMEOUT_SECONDS" "$trusted_signer" "$@"
 }
-[[ "$(signer_with_timeout version)" == "lta-release-offline-v1" ]] \
+trusted_signer_protocol="$(signer_with_timeout version)"
+[[ "$trusted_signer_protocol" == "lta-release-offline-v1" ]] \
   || { echo "unsupported trusted verifier protocol" >&2; exit 1; }
 
 BUNDLE_DIR="$work/bundle"
@@ -1027,9 +1030,11 @@ if [[ "$TAG" != *-* ]]; then
   if (( RESUMING_ALREADY_LATEST == 0 )); then
     require_latest_release_exact "$BASELINE_HIGHEST_TAG" "$BASELINE_HIGHEST_ID" \
       "Latest changed before final promotion; refusing to overwrite it"
-    [[ "$(highest_stable_release_excluding "$TAG")" == "$BASELINE_HIGHEST_TAG" ]] \
+    other_highest="$(highest_stable_release_excluding "$TAG")"
+    [[ "$other_highest" == "$BASELINE_HIGHEST_TAG" ]] \
       || { echo "the stable release baseline changed before final promotion" >&2; exit 1; }
-    [[ "$(highest_stable_release_excluding "")" == "$TAG" ]] \
+    promotion_highest="$(highest_stable_release_excluding "")"
+    [[ "$promotion_highest" == "$TAG" ]] \
       || { echo "a higher stable release appeared; refusing to promote $TAG" >&2; exit 1; }
     # Set this before the mutating call: gh can fail after the server applied
     # the update. The EXIT trap must restore even in that ambiguous outcome.
@@ -1074,7 +1079,8 @@ else
   require_remote_tag_object
   require_exact_signed_assets
   require_remote_asset_digests
-  [[ "$(highest_stable_release_excluding "$TAG")" == "$BASELINE_HIGHEST_TAG" ]] \
+  other_highest="$(highest_stable_release_excluding "$TAG")"
+  [[ "$other_highest" == "$BASELINE_HIGHEST_TAG" ]] \
     || { echo "the highest stable release changed while publishing a prerelease" >&2; exit 1; }
   require_latest_release_exact "$BASELINE_HIGHEST_TAG" "$BASELINE_HIGHEST_ID" \
     "publishing a prerelease unexpectedly changed Latest"

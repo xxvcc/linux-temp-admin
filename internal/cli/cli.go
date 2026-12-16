@@ -9,9 +9,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -316,6 +319,9 @@ const EnvLang = "LINUX_TEMP_ADMIN_LANG"
 
 // Run is the process entry point: it resolves the language, then dispatches.
 func Run(args []string) int {
+	// Let stdout/stderr report EPIPE. The default SIGPIPE disposition can
+	// terminate the process after activation, before rollback even starts.
+	signal.Ignore(syscall.SIGPIPE)
 	syscall.Umask(0o077)
 	if err := setTrustedPath(os.Setenv); err != nil {
 		fmt.Fprintf(os.Stderr, "cannot set trusted PATH: %v\n", err)
@@ -442,8 +448,10 @@ func shouldAskLang(rest []string, stdinTTY, stderrTTY, stdoutTTY bool) bool {
 		return true
 	}
 	for _, arg := range rest[1:] {
-		if arg == "--allow-non-tty-private-key-output" {
-			return true
+		name, value, assigned := strings.Cut(arg, "=")
+		if name == "--allow-non-tty-private-key-output" || name == "-allow-non-tty-private-key-output" {
+			enabled, _ := strconv.ParseBool(value)
+			return !assigned || enabled
 		}
 	}
 	// invite will refuse this run before any of its own prompts. Do not make a
@@ -516,6 +524,9 @@ func extractLang(args []string) (lang string, rest []string, err error) {
 	sawLang := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if sawLang && (a == "--lang" || strings.HasPrefix(a, "--lang=")) {
+			return "", nil, fmt.Errorf("--lang may be specified only once")
+		}
 		switch {
 		case a == "--lang":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
@@ -582,6 +593,74 @@ func (a *App) Dispatch(args []string) int {
 		a.usage()
 		return 1
 	}
+}
+
+// Reject duplicate settings, including aliases. Leave tokenization to flag so a
+// flag-looking string used as a value never gets mistaken for an option.
+type uniqueFlag struct {
+	flag.Value
+	name     string
+	negative bool
+	seen     map[string]bool
+}
+
+func (f *uniqueFlag) IsBoolFlag() bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
+}
+
+func (f *uniqueFlag) String() string {
+	if f.Value == nil { // flag.PrintDefaults queries the zero value
+		return ""
+	}
+	return f.Value.String()
+}
+
+func (f *uniqueFlag) Set(value string) error {
+	if f.seen[f.name] {
+		return fmt.Errorf("duplicate or conflicting option for --%s", f.name)
+	}
+	if err := f.Value.Set(value); err != nil {
+		return err
+	}
+	// A double negative must never opt in to a privilege or host mutation.
+	if f.negative && f.Value.String() == "false" {
+		return fmt.Errorf("double negative is ambiguous; use the intended option directly")
+	}
+	f.seen[f.name] = true
+	return nil
+}
+
+// Record every spelling by its effective option, including -y and --yes.
+func uniqueFlags(fs *flag.FlagSet) map[string]bool {
+	seen := make(map[string]bool)
+	fs.VisitAll(func(fl *flag.Flag) {
+		name, negative := fl.Name, false
+		if fs.Name() == "invite" {
+			name, negative = strings.CutPrefix(name, "no-")
+		}
+		switch name {
+		case "nopasswd-sudo":
+			name = "sudo"
+		case "y":
+			name = "yes"
+		}
+		fl.Value = &uniqueFlag{Value: fl.Value, name: name, negative: negative, seen: seen}
+	})
+	return seen
+}
+
+// flag.Int uses base zero: "022" would silently select SSH port 18.
+// Use the same decimal convention as the interactive lifetime prompt.
+func decimalIntFlag(fs *flag.FlagSet, dest *int, name string) {
+	fs.Func(name, "", func(value string) error {
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("expected a decimal integer")
+		}
+		*dest = n
+		return nil
+	})
 }
 
 // --- small output/prompt/permission helpers ---

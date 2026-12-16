@@ -132,8 +132,8 @@ unset TAR_OPTIONS GZIP BZIP2 BZIP XZ_OPT
        GOTELEMETRY=off GOAUTH=off timeout -k 5 30 go version); then
     fail "cannot execute the trusted Go toolchain"
   fi
-  [[ "$(awk '{print $3}' <<<"$trusted_go_version")" == go1.26.10 ]] \
-    || fail "trusted Go toolchain is not exactly go1.26.10"
+  [[ "$(awk '{print $3}' <<<"$trusted_go_version")" == go1.26.12 ]] \
+    || fail "trusted Go toolchain is not exactly go1.26.12"
   signer_arch=$(env -i PATH="$PATH" LC_ALL=C HOME=/root GOROOT= GOENV=off \
     GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOEXPERIMENT= GOFIPS140=off \
     GOTELEMETRY=off GOAUTH=off timeout -k 5 30 go env GOARCH) \
@@ -254,7 +254,7 @@ unset TAR_OPTIONS GZIP BZIP2 BZIP XZ_OPT
 LTA_TRUSTED_SIGNER
 ```
 
-The preparation workstation must likewise have Go 1.26.10 installed as its
+The preparation workstation must likewise have Go 1.26.12 installed as its
 local toolchain. An automatically downloaded toolchain is not sufficient: the
 version gate and every reproducible build use `GOENV=off GOTOOLCHAIN=local
 GOFLAGS= GOWORK=off` so they cannot inspect one compiler and build with another
@@ -479,14 +479,16 @@ API and require `verification.verified=true`, `verification.reason=valid`, and
 an armored OpenPGP signature before continuing. Use that same fingerprint as
 `LTA_EXPECTED_TAG_SIGNER_FINGERPRINT` during preparation and publication.
 
-The `Release` workflow uses exactly Go 1.26.10. Its read-only `gate-build` job
+The `Release` workflow uses exactly Go 1.26.12. Its read-only `gate-build` job
 runs vet, uncached race tests, package-serialized root integration tests,
 formatting, shell checks,
 the mirror receiver policy tests, a clean-worktree check, and
 `govulncheck v1.6.0`, then builds static
 amd64/arm64 binaries with fixed tuning, `GOWORK=off`, `-mod=readonly`, and
 `-buildvcs=false`. The ordinary Go workflow uses the same pinned vulnerability
-scanner version; a floating audit tool is not part of the release decision. A
+scanner version. Its ARM64 cross-build job also runs the simulated mirror
+fallback tests under QEMU, using the target architecture to choose assets.
+These tests use mocked HTTP responses and do not exercise ARM64 hardware. A
 separate `Stage Release Draft` `workflow_run`, whose definition comes from the
 default branch rather than the candidate tag, receives only those artifacts and
 uses its narrowly scoped write token to create a new unsigned draft. Candidate
@@ -508,7 +510,7 @@ objects, checks the commit's ancestry against GitHub's `main` rather than a
 caller-configured `origin`, rejects symlinks and submodules, and exports the
 self-contained tree with `git archive`. Ignored/untracked files and candidate
 scripts therefore cannot affect the build. It checks the successful Release
-workflow and draft, rebuilds with exactly Go 1.26.10, `GOWORK=off`, and the CI
+workflow and draft, rebuilds with exactly Go 1.26.12, `GOWORK=off`, and the CI
 flags, then `cmp`s every CI binary byte-for-byte. Draft assets are fetched one
 at a time through the authenticated Release Asset API after an advertised-size
 preflight and under a kernel file-size limit. The source archive has its own size
@@ -575,7 +577,9 @@ LTA_EXPECTED_RELEASE_SIGNER_PUBKEY='<independently recorded 64-hex OLD public ke
 The script copies the removable input into a size-bounded private local snapshot
 under a hard copy timeout, so a replaced special file or stalled medium cannot
 hold the signing ceremony forever or fill the machine before validation. It
-strictly validates the tag/version and complete keyring as well as every
+checks the SHA-256 of the private `PREPARED_SHA256SUMS` against the independent
+record before interpreting any entries or checking the listed files. Both hash
+operations have time limits. It strictly validates the tag/version and complete keyring as well as every
 manifest and recorded value there, proves the private key's public half exactly
 equals the independently selected release signer and is in the candidate
 keyring, and calls only the descriptor-pinned signer on that snapshot. Every
@@ -1008,6 +1012,11 @@ the current version, and both version uploads and stable selection reject tags
 below v2. The client-side `--ignore-existing` flag is not itself an immutability
 boundary.
 
+For both versioned files and stable metadata, the receiver writes each block
+until complete and aborts on zero progress. It syncs the private copy and checks
+its size and SHA-256 against the source stream before changing permissions or
+committing a public name. A failed copy leaves the public path untouched.
+
 Each missing immutable file is copied to a same-directory private temporary,
 synced, and committed with `renameat2(RENAME_NOREPLACE)` before the directory is
 synced. A crash therefore leaves either the final name or a private temporary,
@@ -1205,7 +1214,8 @@ release gate and is exercised by dynamic failure tests.
 
 The convenience install requires curl and a calling shell that supports
 `pipefail`. The downloaded installer runs as root and requires OpenSSL 3,
-sha256sum, timeout, and curl:
+sha256sum, timeout, curl, sync, flock, and GNU or BusyBox date with
+`date -u -d @SECONDS` support.
 
 ```bash
 set -o pipefail
@@ -1337,6 +1347,14 @@ selects GitHub. `latest.json` must be the canonical single-line JSON emitted by
 the workflow, `SHA256SUMS` must contain lowercase digests in NUL-free text that
 ends with a newline, and detached signatures must be exactly 64 raw bytes.
 
+The receiver, shell installer, and Go upgrader apply the same stable index
+rules. Only final v2 or later versions are accepted. The `published_at` value
+must be a valid UTC timestamp ending in `Z`, with up to nine fractional digits.
+All three reject a timestamp more than 24 hours ahead of the local clock at
+whole-second precision. Check clock synchronization if this fails. An older
+index can still be replayed. Explicit prerelease selection is separate.
+`TestStableManifestContract` runs shared samples against all three readers.
+
 After verification, the installer validates every destination ancestor as
 root-owned and not group/world writable, creates an unpredictable `0600`
 staging file beside the destination, probes the signed candidate under
@@ -1366,6 +1384,13 @@ without fallback. Explicit `--url` and `--url-file` requests retain their
 operator-selected binary/signature source and never silently switch to either
 official source.
 
+The upgrader distinguishes a skipped downgrade from an already installed
+version. For interactive `upgrade --force`, the first prompt covers only the
+download and signature verification. A downgrade or missing version information
+triggers a warning before the separate installation prompt. The command checks
+the installed version again under the lifecycle lock and aborts if it changed.
+`--yes` skips prompts while retaining the warnings and recheck.
+
 Every upgrader download accepts only HTTPS, rejects private/reserved redirect
 targets at the actual dial point, and permits a private initial address only
 for an explicit operator-selected custom URL. Official mirror requests do not
@@ -1378,7 +1403,13 @@ detached signature against the embedded keyring, compares the static version
 witness before candidate execution, bounds the later version process, and
 atomically installs root:root `0755`. A
 byte-identical existing target is a no-op only if its parent and all target
-metadata are already safe; otherwise it is atomically repaired.
+metadata are already safe. Otherwise it is atomically repaired.
+
+A development build may automatically install a missing stable command for an
+account operation or reuse an identical build. Replacing a different installed
+build requires a separate `install --force`. When retrying an uninstall after a
+directory sync failure, the command syncs the existing parent directory even
+if the previous unlink already removed the file.
 
 ## Trust boundaries and residual risk
 

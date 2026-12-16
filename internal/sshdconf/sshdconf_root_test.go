@@ -589,13 +589,13 @@ func TestGrantSucceedsDespiteAnUnverifiableAllowUsers(t *testing.T) {
 	// roll back the intended file and blame a missing Include.
 	reloads := 0
 	m := okManager(t, &reloads)
-	// After the drop-in, the effective config admits the key but the
-	// address-qualified AllowUsers still stands -- exactly what the real host reports.
+	// Only the final read sees this source restriction. It must be propagated
+	// even though no known blocker remains.
 	m.Effective = func(string) (*sysinfo.SSHDConfig, error) {
 		return sysinfo.ParseSSHD("pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys\nallowusers *@10.0.0.0/8\n"), nil
 	}
 	rep := sysinfo.CheckKeyLogin(
-		sysinfo.ParseSSHD("pubkeyauthentication no\nauthorizedkeysfile .ssh/authorized_keys\nallowusers *@10.0.0.0/8\n"),
+		sysinfo.ParseSSHD("pubkeyauthentication no\nauthorizedkeysfile .ssh/authorized_keys\n"),
 		acct, []string{acct})
 	if rep.OK() {
 		t.Fatal("precondition: the pre-grant report should still show the pubkey blocker")
@@ -603,6 +603,9 @@ func TestGrantSucceedsDespiteAnUnverifiableAllowUsers(t *testing.T) {
 	res, err := m.Grant(acct, []string{acct}, rep)
 	if err != nil {
 		t.Fatalf("Grant must accept a drop-in that lifted its blockers even when an address-qualified AllowUsers remains unverifiable: %v", err)
+	}
+	if res.Report.Certain() || len(res.Report.Unverifiable) != 1 {
+		t.Fatal("grant lost post-write uncertainty")
 	}
 	if _, err := os.Lstat(res.Path); err != nil {
 		t.Errorf("the working drop-in was rolled back: %v", err)

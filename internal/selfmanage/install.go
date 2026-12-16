@@ -87,6 +87,15 @@ func ensureInstallDir(dir string) error {
 	return nil
 }
 
+// MatchesInstalled compares a known-safe existing target with the running
+// build without repairing metadata or replacing the target.
+func (m *Manager) MatchesInstalled(expected []byte) (bool, error) {
+	if err := fsutil.RootSafeFile(m.InstallPath); err != nil {
+		return false, err
+	}
+	return sameInstalledBytes(m.InstallPath, expected)
+}
+
 func sameInstalledBytes(path string, expected []byte) (bool, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -136,11 +145,11 @@ func installedFileMetadataSafe(fi os.FileInfo) bool {
 // Uninstall removes the stable command. Unless force is set, the target must be a
 // safe root-owned regular file.
 func (m *Manager) Uninstall(force bool) error {
-	if _, err := os.Lstat(m.InstallPath); os.IsNotExist(err) {
-		return nil
-	}
 	if !force {
 		if err := fsutil.RootSafeFile(m.InstallPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fsutil.SyncParentIfAbsent(m.InstallPath)
+			}
 			return fmt.Errorf("refusing to remove an unsafe path: %w", err)
 		}
 	}
@@ -169,6 +178,27 @@ type UpgradeResult struct {
 // false. A visible but not known durable replacement returns both its result
 // and the durability error; failure alone does not mean nothing changed.
 func (m *Manager) ApplyUpgrade(candidate *UpgradeCandidate, force bool) (UpgradeResult, error) {
+	return m.applyUpgrade(candidate, force, nil)
+}
+
+// ForcedUpgradeBaseline describes what the operator is about to replace. A
+// missing target and a present but unidentified target require different notices.
+func (m *Manager) ForcedUpgradeBaseline() string {
+	current, err := m.InstalledVersion()
+	if err != nil && !errors.Is(err, ErrNotInstalled) {
+		return "unknown"
+	}
+	return current
+}
+
+// ApplyConfirmedUpgrade binds a forced replacement to the version displayed
+// outside the lock. A queued upgrade must not downgrade a newer installation
+// that the operator never saw.
+func (m *Manager) ApplyConfirmedUpgrade(candidate *UpgradeCandidate, previous string) (UpgradeResult, error) {
+	return m.applyUpgrade(candidate, true, &previous)
+}
+
+func (m *Manager) applyUpgrade(candidate *UpgradeCandidate, force bool, previous *string) (UpgradeResult, error) {
 	var result UpgradeResult
 	if candidate == nil || len(candidate.bin) == 0 ||
 		(candidate.signedVersion != "" && !validate.ReleaseVersion(candidate.signedVersion)) ||
@@ -182,6 +212,9 @@ func (m *Manager) ApplyUpgrade(candidate *UpgradeCandidate, force bool) (Upgrade
 		if !force {
 			return result, fmt.Errorf("read installed version: %w", err)
 		}
+	}
+	if previous != nil && result.PreviousVersion != *previous {
+		return result, fmt.Errorf("installed version changed after confirmation, retry upgrade")
 	}
 	if !force {
 		if candidate.signedVersion == "" {

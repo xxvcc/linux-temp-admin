@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/xxvcc/linux-temp-admin/internal/audit"
+	"github.com/xxvcc/linux-temp-admin/internal/buildinfo"
 	"github.com/xxvcc/linux-temp-admin/internal/config"
 	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
 	"github.com/xxvcc/linux-temp-admin/internal/selfmanage"
@@ -81,6 +82,9 @@ func TestUninstallMenuStopsAfterVisibleRemoval(t *testing.T) {
 }
 
 func TestStableInstallReportsVisibleDurabilityFailure(t *testing.T) {
+	previous := buildinfo.Version
+	buildinfo.Version = "2.1.0"
+	t.Cleanup(func() { buildinfo.Version = previous })
 	for _, tc := range []struct {
 		name            string
 		existing, write bool
@@ -93,7 +97,7 @@ func TestStableInstallReportsVisibleDurabilityFailure(t *testing.T) {
 			a.InstallPath = filepath.Join(dir, "linux-temp-admin")
 			a.Selfmanage = selfmanage.New(a.InstallPath, config.MaxUpgradeBytes)
 			old := []byte("#!/bin/sh\n[ \"$1\" = version ] && echo 2.0.0\n")
-			next := []byte("#!/bin/sh\n[ \"$1\" = version ] && echo 0.0.0-dev\n")
+			next := []byte("#!/bin/sh\n[ \"$1\" = version ] && echo 2.1.0\n")
 			if tc.existing {
 				if _, err := a.Selfmanage.Install(old, false); err != nil {
 					t.Fatal(err)
@@ -141,6 +145,41 @@ func TestStableInstallReportsVisibleDurabilityFailure(t *testing.T) {
 				logs, err := os.ReadFile(logPath)
 				if err != nil || !bytes.Contains(logs, []byte("stable command "+action+" but durability unknown")) || !bytes.Contains(logs, []byte(`"result":"fail"`)) {
 					t.Fatalf("missing committed install audit: %s %v", logs, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDevBuildNeverReplacesSharedScheduledCommand(t *testing.T) {
+	for _, installed := range []string{"9.0.0", "0.0.0-dev"} {
+		t.Run(installed, func(t *testing.T) {
+			a, _, _ := newTestApp(t, "")
+			dir := rootOwnedDir(t)
+			a.InstallPath = filepath.Join(dir, "linux-temp-admin")
+			a.Selfmanage = selfmanage.New(a.InstallPath, config.MaxUpgradeBytes)
+			old := []byte("#!/bin/sh\necho " + installed + "\n")
+			if _, err := a.Selfmanage.Install(old, false); err != nil {
+				t.Fatal(err)
+			}
+			running := filepath.Join(dir, "running")
+			if err := os.WriteFile(running, []byte("#!/bin/sh\n# different build\necho 0.0.0-dev\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			a.Executable = func() (string, error) { return running, nil }
+			for _, check := range []func() error{a.preflightDevelopmentCommand, a.ensureStableInstalled} {
+				if err := check(); err == nil || !strings.Contains(err.Error(), "refuses to replace") {
+					t.Fatalf("expected explicit installation refusal: %v", err)
+				}
+			}
+			got, err := os.ReadFile(a.InstallPath)
+			if err != nil || !bytes.Equal(got, old) || a.stableCommandReplaced {
+				t.Fatalf("shared command changed: %v", err)
+			}
+			if installed == buildinfo.Version {
+				a.Executable = func() (string, error) { return a.InstallPath, nil }
+				if err := a.ensureStableInstalled(); err != nil {
+					t.Fatal(err)
 				}
 			}
 		})

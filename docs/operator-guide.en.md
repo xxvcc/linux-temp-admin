@@ -32,12 +32,16 @@ The interactive flow:
 
 1. chooses a username, using a random suffix by default;
 2. detects or asks for the invite host and SSH port;
-3. grants sudo by default, with an option for a regular account;
+3. defaults to passwordless sudo only for interactive terminal invites. Use `--no-sudo` to opt out.
 4. uses one terminal prompt for the lifetime: Enter keeps 24 hours, and an explicit `never` selects a permanent account;
 5. shows the complete summary for confirmation;
 6. creates the account and grants, creates a task when automatic revocation is enabled, and only then prints the invite credential.
 
-Explicit lifetime and automatic-removal flags keep their existing rules: `--auto-revoke` cannot be changed to permanent at the prompt, and `--no-auto-revoke` skips the lifetime question. Piped input retains the existing y/n automatic-removal choice; `--yes` never prompts. Invalid terminal input is retried, and end-of-input cancels. The final confirmation clearly identifies permanent accounts.
+`--auto-revoke` keeps automatic expiry enabled. Both `--no-auto-revoke` and `--auto-revoke=false` skip the lifetime question and create a **permanent account**. Piped input without `--yes` still receives the y/n prompt when applicable and requires a final confirmation. End-of-input cancels the operation.
+
+- `--sudo=false`, `--sudo=0` and the legacy alias `--nopasswd-sudo=false` are equivalent to `--no-sudo`. Use `--fix-sshd=false` to disable automatic repairs and `--install-deps=false` to disable package installation.
+- Specify each invite option only once. The tool rejects duplicates, opposing switches, an alias paired with its original name, and double negatives such as `--no-sudo=false`.
+- Supply nonempty values when using `--user` or `--host`. Ports and hours use decimal even with leading zeros. For example, `--port 022 --hours 010` means port 22 for 10 hours. Specify `--port` if the listening port is ambiguous.
 
 Before creating anything, the tool checks whether the planned credential is compatible with the effective sshd configuration. An unresolved blocker reported by the check refuses creation, and incomplete knowledge is reported as `UNVERIFIED`. "Verified against the effective sshd config" means only that this configuration check completed without a known blocker or unevaluated rule; it is not end-to-end proof of the network, firewall, PAM, SELinux, or running sshd state. Test the invite through the intended connection path before delivery.
 
@@ -45,7 +49,7 @@ Before creating anything, the tool checks whether the planned credential is comp
 
 Without `--host`, interactive mode first queries fixed-address cloud metadata endpoints and inspects local interfaces. Those endpoints are `http://169.254.169.254/latest/meta-data/public-ipv4` and `http://100.100.100.200/latest/meta-data/eipv4`, and both are requested before the create confirmation. The first is link-local; the second is in the `100.64.0.0/10` shared address space and is **not guaranteed to stop at the local link**, so on a non-cloud host these are two requests that may leave the machine. Interface inspection sends no traffic; metadata uses plaintext HTTP and avoids DNS, redirects, and environment proxies, but it may traverse the local or cloud-provider network and its response is unauthenticated. The detected value is only a default that the operator must confirm or replace. Especially for password login, verify the Host first through the cloud console, DNS, or another independent channel so the invitee is not directed to submit the password to the wrong SSH server. Only when no public address is found does the tool ask permission to query a public IP service, which exposes the server's egress address to that third party; that result also requires confirmation.
 
-`--yes` mode never queries a public IP service and requires an explicit `--host`. The host accepts a plain domain, IPv4, or IPv6 value; pass the port separately with `--port`.
+With `--yes` or non-terminal input, you must specify `--host`. Address detection is skipped. Use a plain domain, IPv4 or IPv6 address and pass the port separately with `--port`.
 
 Without `--port`, the tool reads the effective port from `sshd -T`, then falls back to the static `sshd_config` or OpenSSH's default port 22. If the effective probe fails, the configuration is corrupt, or the sources cannot provide one reliable conclusion, invite fails and requires an explicit `--port`. `doctor` reports both the best-effort value and original diagnostic instead of presenting the fallback as confirmed.
 
@@ -55,7 +59,7 @@ Without `--port`, the tool reads the effective port from `sshd -T`, then falls b
 # 12 hours with sudo
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --sudo --hours 12
 
-# Regular account
+# Skip the managed sudo grant
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --no-sudo
 
 # Explicit username, prefix, host, or port
@@ -73,19 +77,42 @@ The account-database entry is past-date expired and password-locked from `userad
 
 ## Deliver the invite
 
-The bundle contains Host, Port, User, expiry, sudo state, login verdict, and a command that saves the one-time private key. Only the public key is stored on the server; the private key is printed once after successful creation.
+The header lists Host, Port, User, expiry, login verdict and `Managed sudo`. This last field indicates whether this tool added a sudoers grant. Even when the value is `no`, check existing host rules, supplementary groups and directory services separately.
 
-Forward the complete bundle through trusted private chat. After saving the key, the collaborator forms the SSH command from the header fields:
+Issue one invite per person and host. The server stores only the public key. The private key appears once. Deliver the credential separately from the connection details over an encrypted channel restricted to the intended recipient. Avoid screen recordings, clipboard sync and chat backups.
 
-```bash
-ssh -i ./USER.key -p PORT USER@HOST
-```
+### How to sign in as the recipient
 
-Invite fields and command blocks use a fixed English format so the bundle can be forwarded verbatim. Never put a real invite in a group chat, ticket, knowledge base, or public page.
+If you will use the key, sign in with your own local account on the device where you receive and save it and start the SSH connection. **Do not run the import or `ssh` command in the terminal of the VPS where the temporary account was created. Never paste the key there.** If you already have an SSH window connected to that VPS, you can leave it open and start a new terminal on the receiving device.
+
+Choose one method. Copy the entire key from `-----BEGIN OPENSSH PRIVATE KEY-----` through `-----END OPENSSH PRIVATE KEY-----`, preserving line breaks. Do not copy the whole invite.
+
+**Graphical SSH app** users can skip the commands. Open Keys, choose Import or Paste private key, paste the key and save it. Create a connection with the Host, Port and User from the invite and select the saved key.
+
+**Local terminal** users on Linux, macOS or WSL need Bash, OpenSSL, `ssh` and standard terminal utilities.
+
+1. Check that the invite came from a trusted administrator. Copy and run only the full line starting with `/bin/bash` under Option B. Check the current user, device name and save path shown on screen. If any of them looks wrong, press `Ctrl+C` to cancel. **Wait for “Paste only if correct” on a new line.** If the command fails or the shell prompt returns, do not paste the key. Shell history could record it.
+2. Paste the complete key. Input stays hidden. Press Enter, then `Ctrl+D`. After checking SHA-256, the importer saves the key on the receiving device as `~/.ssh/<username>.key` with mode `0600`. The filename comes from the invite's User field. For example, `ops-demo` gives `~/.ssh/ops-demo.key`. On a mismatch, retry from step 1.
+3. After “Saved”, run the `ssh` command from step 3 of this invite in the same terminal.
+
+**If the import stops**, check these two things.
+
+- The importer creates `~/.ssh` with mode `0700` if missing. An existing directory must belong to your local user, must not be a symlink and must not allow group or other users to write. The importer leaves its permissions unchanged.
+- The importer stops if a file, directory or symlink already occupies the key path. This can happen across servers or with a replacement invite for the same username. Check which connections use the old key before renaming it, keeping it safe and updating those connections. You can also import the new key in an SSH app. Avoid deleting the old key.
+
+With either method, verify the server's SSH host fingerprint with the administrator over an independent channel before accepting it on first connection.
+
+### Revocation and interrupted delivery
+
+The same key works repeatedly while access remains active. Revoke access as soon as work ends. If the credential may be lost or exposed, identify and revoke the original account before issuing another invite. Keep the complete bundle out of group chats, tickets, knowledge bases and public pages.
+
+Before activation a `delivery-<username>.pending` file records only the name, UID and generation. Pipe writes have per-write deadlines of 10 seconds for stdout and 2 seconds for diagnostics. A short, broken or timed-out credential write triggers rollback. A complete write only confirms local output. Run `doctor` after interruption. If delivery is uncertain the account may be active. Verify identity, use `revoke` and discard the credentials.
 
 ## Automation and non-interactive use
 
-A non-interactive invite requires an explicit host. Granting sudo must repeat the username, and non-terminal stdout must explicitly acknowledge that the output channel can carry a private key:
+Both `--yes` and non-terminal stdin require an explicit `--host` and default to no managed sudo grant. Even with piped confirmation, granting sudo requires `--sudo` and an explicit `--user`. Repeat the same name with `--confirm-sudo`. Whenever you supply `--confirm-sudo`, all three options must agree.
+
+The tool refuses to print a private key or password to non-terminal stdout by default. Only enable this output as shown below if the receiving process protects the credential. Keep it out of CI logs and ordinary text records.
 
 ```bash
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite \
@@ -96,7 +123,7 @@ A non-interactive invite requires an explicit host. Granting sudo must repeat th
   --allow-non-tty-private-key-output
 ```
 
-Unattended mode never installs dependencies or changes sshd implicitly; pass `--install-deps` or `--fix-sshd` explicitly. Treat logs, CI output, and downstream pipelines as private-key channels.
+Unattended installs and sshd repairs require explicit `--install-deps` and `--fix-sshd` respectively. Protect the output channel and all downstream processes as carefully as a private key.
 
 ## Inspect status
 
@@ -106,6 +133,8 @@ Unattended mode never installs dependencies or changes sshd implicitly; pass `--
 ```
 
 Status reports account identity, UID, expiry, auto-delete task, identity-quarantine deadline, and registry anomalies. An account created by v2.9.3 or earlier that still has only a first-field GECOS generation witness is shown as `generation-bound-first-field-compat`; `doctor` recommends revoking it promptly and issuing a new invite with the current version. `doctor` also reports orphaned sudoers files and sshd exceptions, plus orphaned, missing, or invalid expiry-revoke and quarantine-finalizer tasks; existing `at` jobs require atd to be running and persistently enabled at boot, and `doctor` observes service state without repairing it. With no account awaiting a schedule, it does not independently prove that the systemd or `at` backend is available.
+
+In `status --user`, `recorded-sudo` and `recorded-auto-delete` are historical settings. `sudo-drop-in` and `sshd-drop-in` describe file presence only. Check effective policy separately. `expiry-task` and `finalizer-task` verify the respective schedules. During quarantine the original task may already be cancelled, so check the finalizer. An uncertain handoff or incomplete cleanup of the old task is audited as `partial`.
 
 ## Revoke an account
 
@@ -127,13 +156,15 @@ Before deleting an `at` job, the tool rereads its body and rechecks the UID or e
 
 For compatibility with old automatic tasks, a `linux-temp-admin revoke --yes` command without UID/generation arguments cannot prove that its old deletion intent still names the same account if it collides with a concurrent same-name `invite`. The command warns explicitly, deletes no account, and exits successfully so systemd cannot retry the old task against the new generation; a manually issued non-interactive command of the same shape follows the same rule. After the concurrent operation finishes, run `linux-temp-admin doctor` and invoke `linux-temp-admin revoke` again against the current account.
 
-An account reported by `linux-temp-admin doctor` as `legacy-unverified` carries an old fixed identity marker, so same-name/same-UID reuse cannot be excluded. After manual inspection, it can be recovered only by running `linux-temp-admin revoke --user <name> --force` in an interactive terminal and typing the complete username. If the old v2 registry row still has only nine fields and therefore no recorded UID, this manual path is available only while the current account retains the exact fixed marker and has UID 1000 or greater. Before stripping a grant, disabling login, or deleting anything, the command formally migrates the registry to v5, creates `identity-sequence`, and rechecks both the semantic registry record and complete passwd snapshot; a migration or recheck failure leaves those account states untouched. The historical timer's `--yes --force --confirm-force` arguments and every other non-interactive invocation are denied deletion authority for this account class. If an old timer's UID/generation tuple exactly matches the unbound row, it only removes this tool's sudoers/sshd grants and then cancels the old expiry task; it never reads passwd deletion policy, disables or deletes the account, or changes the registry. A grant-removal failure does not actively cancel the task so systemd can retry; a fired `at` or legacy one-shot job still requires manual handling. Cancellation failure also returns nonzero, and the account and row always remain for manual recovery. Low or root UIDs, reserved names, and marker mismatches remain protected. `linux-temp-admin doctor` reports any surviving old task as orphaned, and `linux-temp-admin cleanup-expired --compact` can also cancel it while retaining the live account and registry row for manual handling.
+An account reported by `linux-temp-admin doctor` as `legacy-unverified` carries an old fixed identity marker, so same-name/same-UID reuse cannot be excluded. After manual inspection, it can be recovered only by running `linux-temp-admin revoke --user <name> --force` in an interactive terminal and typing the complete username. If the old v2 registry row still has only nine fields and therefore no recorded UID, this manual path is available only while the current account retains the exact fixed marker and has UID 1000 or greater. Before stripping a grant, disabling login, or deleting anything, the command formally migrates the registry to v5, creates `identity-sequence`, and rechecks both the semantic registry record and complete passwd snapshot; a migration or recheck failure leaves those account states untouched. The historical timer's `--yes --force --confirm-force` arguments and every other non-interactive invocation are denied deletion authority for this account class. If an old timer's UID/generation tuple exactly matches the unbound row, it only removes this tool's sudoers/sshd grants and then cancels the old expiry task; it never reads passwd deletion policy, disables or deletes the account, or changes the registry. A grant-removal failure does not actively cancel the task so systemd can retry; a fired `at` or legacy one-shot job still requires manual handling. Cancellation failure also returns nonzero, and the account and row always remain for manual recovery. Low or root UIDs, reserved names, and marker mismatches remain protected. When the live legacy marker and recorded UID still match, the task is retained to strip grants at expiry. For an unverifiable legacy identity, `doctor` can report an orphan task and `cleanup-expired --compact` can cancel it. A live account still needs manual attention.
 
 A generation-bound account created by v2.9.3 or earlier has only the old full marker in its first GECOS field. While it remains unchanged, `status` reports `generation-bound-first-field-compat` and ordinary or automatic revoke can still use the recorded UID/generation plus the complete old snapshot. Every passwd reread during revoke must be byte-for-byte equal to the snapshot captured at its start, and `doctor` advises revoking the account promptly and issuing a new invite with the current version. `status` and `doctor` never rewrite an old account implicitly. If its first-field witness is already gone and it has no fifth-field witness, the account stays protected for operator inspection and manual handling. Same-name/same-UID guesses cannot recover it, and the tool never reconstructs the missing witness from registry contents.
 
 After upgrading from v2.9.1 or another older release, manually verify any live pending creation row shown by `status` or `doctor` really came from a failed invite. Selecting that row in the menu automatically enters the same recovery gate as `linux-temp-admin revoke --user <name> --force`, and an interactive terminal must still type the full username. The tool also checks the random pending generation, GECOS, recorded UID (zero or the current UID), managed Home, non-root UID/GID, and nonempty shell. With systemd, a proved pending identity is immediately stripped of access and retains its exact generation in background quarantine. Only the synchronous fallback weakens it to a UID-only deletion-recovery witness. `--yes`, automatic revoke, uninstall bulk removal, piped input, and every identity mismatch refuse the initial recovery authorization.
 
-After deletion authorization, identity checks, and the pre-artifact job/process quiescence pass succeed, the tool persists a deletion-recovery witness before controlled mail/Home cleanup and `userdel`. After the first Home cleanup it checks jobs, processes, and stable identity again immediately before `userdel` (name, UID/GID, Home, and fifth-field generation witness, or the complete snapshot for an old single-marker account), then reconfirms the same passwd identity and repeats UID/GID-bound Home cleanup in case the final quiescence pass recreated it. If account deletion, the post-deletion mail-spool sweep, or task cleanup is interrupted, `status` and `doctor` show the recovery state, a same-name `invite` refuses to overwrite the witness, and `cleanup-expired --compact` does not discard the witness. When the account is absent or still exactly matches the recorded generation, run `linux-temp-admin revoke --user <name>` to resume. For an absent account, every narrow mail sweep confirms before and after that neither the local passwd database nor NSS contains the name. An identifiable automatic task is retained in either state, but only a systemd job retries automatically under its restart policy; `at` and legacy one-shot jobs require a manual retry. Legacy, unregistered, and pending-rollback paths retain only a UID witness. If that account is still live, inspect it and run `linux-temp-admin revoke --user <name> --force` in an interactive terminal, then type the complete username; every non-interactive invocation is refused. The old automatic task for such a live account is treated as orphaned and cancelled, while the registry witness remains for manual recovery.
+If a new account still has a `pending` row but passwd already contains the complete fifth-field `lta-m=` marker, invite rollback or the interactive recovery above also checks the sequentially reserved UID/GID pair, exact generation, managed Home, private group and complete passwd snapshot. Recovery proceeds synchronously with a durable generation-bound deletion witness. Scheduled jobs cannot initiate this transition.
+
+After deletion authorization, identity checks, and the pre-artifact job/process quiescence pass succeed, the tool persists a deletion-recovery witness before controlled mail/Home cleanup and `userdel`. After the first Home cleanup it checks jobs, processes, and stable identity again immediately before `userdel` (name, UID/GID, Home, and fifth-field generation witness, or the complete snapshot for an old single-marker account), then reconfirms the same passwd identity and repeats UID/GID-bound Home cleanup in case the final quiescence pass recreated it. If account deletion, the post-deletion mail-spool sweep, or task cleanup is interrupted, `status` and `doctor` show the recovery state, a same-name `invite` refuses to overwrite the witness, and `cleanup-expired --compact` does not discard the witness. When the account is absent or still exactly matches the recorded generation, run `linux-temp-admin revoke --user <name>` to resume. For an absent account, every narrow mail sweep confirms before and after that neither the local passwd database nor NSS contains the name. An identifiable automatic task is retained in either state, but only a systemd job retries automatically under its restart policy; `at` and legacy one-shot jobs require a manual retry. Legacy and unregistered accounts and synchronous rollbacks with a still-pending marker retain only a UID witness. If that account is still live, inspect it and run `linux-temp-admin revoke --user <name> --force` in an interactive terminal, then type the complete username; every non-interactive invocation is refused. The old automatic task for such a live account is treated as orphaned and cancelled, while the registry witness remains for manual recovery.
 
 For an account recorded with `SequentialID`, that bit also proves creation used one reserved number for both the UID and private GID. Before Home/mail cleanup, final deletion requires the same-name private group to remain present with that GID, an explicitly disabled `/etc/group` password (`x`, `*`, or an `!` prefix), no enabled gshadow password, explicit members, or administrators, and no other local account or group referring to the GID. An empty `/etc/group` password is not a trusted explicit lock value, and account-tool documentation differs on its semantics, so the tool fails closed. After the account disappears, repeated local-passwd and NSS checks must also show no same-name identity. Only if the group remains after `userdel --` does the tool run `groupdel --`, then verify that both account and group remain absent. It subsequently verifies that `/etc/subuid` and `/etc/subgid` contain no same-name assignment, but does not guess at and rewrite a residual range. Any account-database state that cannot be established reliably returns nonzero and retains the deletion-recovery row. An old or non-sequential row whose account is already absent does not prove which same-name group may be deleted, so it too remains for operator handling.
 
@@ -146,6 +177,8 @@ Deleting an unregistered account requires explicit `--force` and an additional u
 ```
 
 `linux-temp-admin cleanup-expired --compact` removes stale registry rows and orphaned sudoers files, sshd exceptions, and revoke tasks. It **never deletes an account**. Without `--compact`, the command only displays registry entries and guidance; it performs no cleanup. Use `linux-temp-admin revoke` to delete an account and `linux-temp-admin status` to list them.
+
+When the sequence proves prior use and `registry.tsv` is missing, reads, invites, scheduled revocations and compaction fail. Restore the registry from a trusted backup of this host and reconcile accounts, grants and the high-water mark. Do not create an empty file or roll the sequence back. `recover-identity-sequence` cannot rebuild the registry.
 
 ### Recover a missing identity sequence
 
@@ -163,13 +196,19 @@ The command displays the highest registered UID, current local allocation range,
 
 If sshd disables public-key login, changes the `authorized_keys` path, or uses an AllowUsers list, the tool reports it before creation; an unresolved blocker refuses the invite.
 
-The preferred repair is an exception scoped only to the new account:
+**Review the host authentication policy first.** An exception can enable public keys, change their lookup path, permit Ed25519 or relax user and group allowlists. Setting `AuthenticationMethods` to public key alone removes any requirement for a second factor. Decline that change where multi-factor authentication (MFA) is mandatory.
+
+The summary lists the planned changes. When actual group membership is needed to determine the restrictions, an explicit repair request discloses the range of possible changes in advance. Only use the following command if a per-account exception is permitted.
 
 ```bash
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --sudo --fix-sshd
 ```
 
-This option writes an account-scoped sshd drop-in without changing global policy. It checks syntax with `sshd -t`, then checks the effective configuration with `sshd -T -C user=...`. When a running sshd can be reached, it requests a reload and never a restart. If no running daemon can be notified, the file remains for socket activation or the next start, but the invite says `UNVERIFIED`. Other grant failures attempt to remove the file and abort; a failed removal or restorative reload returns nonzero and retains recovery evidence. A successful `revoke` removes the exception and requests another reload. Explicit `DenyUsers` and `DenyGroups` rules are never bypassed.
+The tool writes an account-specific drop-in, checks syntax with `sshd -t`, then verifies the effective configuration with `sshd -T -C user=...`. An explicit denial via `DenyUsers`, `DenyGroups` or `RefuseConnection yes` blocks the invite. Unresolved conditions such as source address result in an `UNVERIFIED` key invite.
+
+The tool only requests a reload of a persistent sshd. If it cannot notify a daemon, the file remains for socket activation or the next start, and the invite says `UNVERIFIED`. Other grant failures trigger an attempt to remove the file and abort. A failed removal or restorative reload returns nonzero and retains recovery evidence. Successful revocation removes the exception and requests a reload.
+
+Do not create exceptions by hand under managed filenames. Reusing a name clears prior files before creating the account, and the next generated username will differ.
 
 When public keys cannot be used, password login can be selected explicitly:
 
@@ -177,9 +216,13 @@ When public keys cannot be used, password login can be selected explicitly:
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin invite --sudo --password-login
 ```
 
-The tool creates a random password shown once only after the effective sshd configuration check finds neither a password-credential blocker nor an unevaluated rule. This is still not an end-to-end login test. Passwords are the weaker grant because they can be attacked over the network throughout their lifetime; prefer public keys.
+The tool sets and displays a random password once only after the effective sshd configuration check confirms compatibility. Test the actual connection separately. Prefer public keys because passwords are exposed to online guessing throughout their lifetime.
 
 ## Expiry and automatic revocation
+
+After submission the tool reads back the command, identity, generation, trigger and backend state. It requires a verified expiry task before activating a timed account and a verified finalizer before handing off quarantine. Investigate errors and residual jobs after a scheduling failure. The fallback account date is the next UTC midnight, up to 24 hours later, and cannot guarantee termination of existing sessions.
+
+When preparing the shared revoke command, development builds allow first installation or reuse of identical bytes and version. On conflict, use the installed command. For a deliberate replacement, verify the build independently and use `install --force` separately on an isolated test host. Revoke attempts synchronous cleanup when a safe handoff is unavailable.
 
 The default lifetime is 24 hours with automatic revocation scheduled. A persistent systemd timer is preferred; an existing `at`/`atd` service is used only when systemd is unavailable or its failed scheduling attempt was safely rolled back. `at` is never installed automatically. If neither backend can schedule revocation successfully, the invite enters fail-closed rollback. If account, grant, or task cleanup cannot be confirmed, the command returns nonzero and, when necessary, retains a disabled account and registry witness for manual recovery instead of reporting an incomplete cleanup as success.
 
@@ -198,7 +241,7 @@ A default random-name invite computes its lifetime once after immediate job clea
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin uninstall --yes --remove-users --purge-audit
 ```
 
-Uninstall first applies the same identity checks and cleanup as a normal `revoke` to each account in the inventory. It deletes state and the program only after confirming that every account, grant, exception, and task is gone. Any item that cannot be confirmed during account cleanup aborts the uninstall and keeps the management command and state. Running uninstall from the temporary account's own session is refused.
+Uninstall first applies the same identity checks and cleanup as a normal `revoke` to each account in the inventory. It deletes state and the program only after confirming that every account, grant, exception, and task is gone. Any item that cannot be confirmed during account cleanup aborts the uninstall and keeps the management command and state. Use an independent administrator session or console. The self-session check relies on `SUDO_USER` and may miss the original account when other elevation methods are used.
 
 A live account whose NAMED BY column reads `passwd-marker-block-only` is named only by the lifecycle marker in its passwd GECOS field: no registry row, and none of this tool's sudo grants, sshd exceptions, or auto-delete tasks. Such an account is never deleted automatically, and by default it also aborts the uninstall — it may be a permanent account whose registry row was lost, but it may equally be **any local user** who wrote the same text onto their own account with `chfn`. Once you have confirmed it is not an account this tool created, clear the marker (`usermod -c '' <name>`) or skip it explicitly:
 
@@ -215,6 +258,7 @@ The audit log remains at `/var/log/linux-temp-admin/audit.log` by default. The l
 ```text
 /usr/local/sbin/linux-temp-admin
 /var/lib/linux-temp-admin/v2/registry.tsv
+/var/lib/linux-temp-admin/v2/delivery-<username>.pending
 /var/lib/linux-temp-admin/v2/identity-sequence
 /var/lib/linux-temp-admin/v2/prefs
 /var/log/linux-temp-admin/audit.log

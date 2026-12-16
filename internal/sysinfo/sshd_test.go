@@ -854,3 +854,45 @@ func TestAuthorizedKeysFileTokensAreExpandedBeforeBlocking(t *testing.T) {
 		t.Fatal("the home-relative spelling must still be accepted before a username is known")
 	}
 }
+
+func TestGroupRulesMatchTheEntireGroupName(t *testing.T) {
+	for _, check := range []func(*SSHDConfig, string, []string) LoginReport{CheckKeyLogin, CheckPasswordLogin} {
+		for _, tc := range []struct {
+			directive, group string
+			blocker          Blocker
+			blocked          bool
+		}{
+			{"allowgroups staff@example.org", "staff", BlockAllowGroups, true},
+			{"allowgroups staff@*.org", "staff@example.org", BlockAllowGroups, false},
+			{"denygroups staff@example.org", "staff", BlockDenyGroups, false},
+			{"denygroups staff@*.org", "staff@example.org", BlockDenyGroups, true},
+		} {
+			cfg := ParseSSHD("pubkeyauthentication yes\npasswordauthentication yes\n" + tc.directive)
+			if got := check(cfg, "alice", []string{tc.group}); got.Has(tc.blocker) != tc.blocked {
+				t.Errorf("%s with group %q: blockers %v, want blocked=%v", tc.directive, tc.group, got.Blockers, tc.blocked)
+			}
+		}
+	}
+}
+
+func TestRefuseConnectionAppliesBeforeBothCredentialTypes(t *testing.T) {
+	const base = "pubkeyauthentication yes\npasswordauthentication yes\nauthorizedkeysfile .ssh/authorized_keys\n"
+	for _, tc := range []struct {
+		setting          string
+		certain, blocked bool
+	}{
+		{"", true, false},
+		{"refuseconnection no\n", true, false},
+		{"refuseconnection yes\n", false, true},
+		{"RefuseConnection YES\n", false, true},
+		{"refuseconnection unknown\n", false, false},
+	} {
+		cfg := ParseSSHD(base + tc.setting)
+		for _, check := range []func(*SSHDConfig, string, []string) LoginReport{CheckKeyLogin, CheckPasswordLogin} {
+			rep := check(cfg, "invitee", []string{"invitee"})
+			if rep.Certain() != tc.certain || rep.Has(BlockRefuseConnection) != tc.blocked || rep.Fixable() {
+				t.Errorf("verdict for %q: %+v", tc.setting, rep)
+			}
+		}
+	}
+}

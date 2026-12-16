@@ -10,7 +10,7 @@
 - amd64 或 arm64；
 - 主要支持 Debian、Ubuntu、RHEL、Rocky、AlmaLinux、Fedora 和常见宝塔环境；
 - Alpine 和 Arch Linux 为尽力支持；
-- 安装需要 root 权限、curl、OpenSSL 3、sha256sum、timeout、sync 和 flock；
+- 安装需要 root 权限、curl、OpenSSL 3、sha256sum、timeout、sync、flock 和支持 `date -u -d @秒数` 的 GNU 或 BusyBox date。
 - GitHub CDN 回退还需要 `getent` 或 `nslookup`，用于验证并固定每个重定向目标的公网地址。
 
 二进制本身不依赖动态库或语言运行时。账号生命周期仍会使用系统的 `id`、`useradd`、`userdel`、`groupdel`、`usermod` 和 `chage`；密码登录还需要 `chpasswd`，授予 sudo 时还需要 `sudo` 和用于写入前策略校验的 `visudo`。`groupdel` 用于清理 `userdel` 可能留下、且已由登记中的 `SequentialID` 证明 GID 的受管同名私有组；它因此属于基础依赖，即使目标发行版上的 `userdel` 通常会自行删除该组。程序不回退到发行版 `adduser`/`deluser` 或任意 BusyBox 账号 applet：这些实现的参数、配置及编译期 shadow/group 语义不能仅凭命令名证明与 shadow 工具链等价。缺失依赖可在交互确认后通过 apt、dnf、yum 或 apk 安装；账号 helper 分别由 Debian 系的 `passwd`、RPM 系的 `shadow-utils` 或 Alpine/Arch 的 `shadow` 包提供。使用 apt 时，程序会依次尝试更新索引和安装软件包；即使旧缓存让安装完成，索引更新失败仍会作为错误返回并保留诊断。
@@ -77,6 +77,10 @@ https://dl.ll.cd/linux-temp-admin
 4. 只有传输故障才丢弃整套镜像文件，并从同一 GitHub tag 重新下载；
 5. 校验和、签名、manifest 语义或候选版本失败都会立即停止。
 
+镜像接收器、安装器与升级器只接受指向 v2 及以上正式版的稳定索引。`published_at` 必须是以 `Z` 结尾的有效 UTC 时间，可含 1 至 9 位小数。按整秒比较，超过本机时间 24 小时就会拒绝该索引。请先核对系统时钟和发布记录。时间检查无法排除旧索引重放，需要固定版本时应显式指定发行标签。
+
+镜像索引传输失败时，从 GitHub Latest 回退下载的版本也必须是已签名的 v2 或更高正式版。安装器和升级器会在执行前检查已验签二进制中的版本标记。安装预发布版时，请在安装器中指定精确标签。
+
 传输故障包括 DNS、TLS、超时、HTTP、空响应、超限响应和不完整下载。镜像重定向、非规范 manifest、SHA-256 不匹配、ed25519 验签失败和版本不匹配不是传输故障，不能通过切换来源掩盖。
 
 官方镜像文件必须直接返回，不允许重定向。GitHub Release CDN 可以使用经过公网地址验证的 HTTPS 重定向。所有下载都有连接/总超时、大小硬限制和有界重试。
@@ -102,6 +106,8 @@ https://dl.ll.cd/linux-temp-admin
 
 升级器遵循与安装器相同的镜像优先、完整来源和 fail-closed 规则。默认只在版本更新时替换；明确需要同版重装、降级或修复不可读目标时才使用 `--force`。
 
+交互式 `upgrade --force` 第一次确认仅授权下载和验签。随后程序核对已安装版本与已签名候选版本，遇到降级或版本信息不完整会先告警，再单独请求安装确认。持锁复核时若版本状态已变化，本次操作会停止。`--yes` 跳过交互确认，仍保留告警和复核。常规升级遇到旧版会提示已跳过降级，同版则提示已安装。
+
 自定义公开来源：
 
 ```bash
@@ -116,6 +122,8 @@ https://dl.ll.cd/linux-temp-admin
 
 显式 `--url` 或 `--url-file` 只使用操作者选择的来源，失败时不会静默切换到官方镜像或 GitHub。该路径下载选定的二进制及其 detached ed25519 签名，并使用内置 keyring 验证，但不下载 `SHA256SUMS`。
 
+`--url` 和 `--url-file` 最多选一个，不能重复或传入空值。每个 HTTPS 地址最多 2048 字节，自动生成的签名地址也受此限制。文件支持 LF 或 CRLF 换行。
+
 ## 安装本地二进制
 
 ```bash
@@ -123,6 +131,8 @@ https://dl.ll.cd/linux-temp-admin
 ```
 
 `install` 把当前正在运行的二进制放到标准路径，不联网，也不额外验签，适用于离线机器或自行构建的文件。它通过 `/proc/self/exe` 复制当前 inode；只有在已经独立信任该二进制时才能使用。目标内容不同时需要显式 `--force`。
+
+所有计划撤销任务共用标准路径。开发构建（`-dev`）在准备账号操作时，只能首次安装或复用版本和文件内容都相同的命令。即使版本号相同，构建内容不同也会阻止自动替换。请使用已安装的命令，或在隔离测试机上确认源码和构建后，单独执行 `./linux-temp-admin install --force`。
 
 ## 诊断安装问题
 
@@ -137,4 +147,4 @@ https://dl.ll.cd/linux-temp-admin
 - checksum、signature、manifest、version 或架构错误：完整性故障，立即停止，不要强制绕过；
 - OpenSSL 版本、系统工具、pidfd 或 sshd 条件不满足：主机环境问题，按 `doctor` 的具体结果处理。
 
-卸载和受管账号处理见[管理员指南](operator-guide.md#卸载)。
+如果卸载已删除标准命令，却报告父目录同步失败，请从另一份已验证的二进制重试卸载。即使命令已不存在，重试仍会同步现有父目录。卸载和受管账号处理见[管理员指南](operator-guide.md#卸载)。
