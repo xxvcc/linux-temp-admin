@@ -1010,6 +1010,20 @@ func TestAtFallbackFailureNamesOnlyWhatThisHostIsMissing(t *testing.T) {
 	}
 }
 
+func TestSchedulePreservesFallbackVerificationAndRollbackErrors(t *testing.T) {
+	sys := &fakeSystem{
+		hasSystemctl: true, hasAt: true, atID: "42",
+		atJobsErr: errors.New("atq unavailable"), removeAtErr: errors.New("atrm unavailable"),
+	}
+	// No unit directory exists, so systemd fails before contacting the manager.
+	s := newScheduler(filepath.Join(t.TempDir(), "missing"), sys)
+	unit, err := s.Schedule("xxvcc-a1", 1001, testGeneration, deadlineAfter(s, 1))
+	if unit != "" || !errors.Is(err, os.ErrNotExist) || !errors.Is(err, sys.atJobsErr) || !errors.Is(err, sys.removeAtErr) {
+		t.Fatalf("lost a cause: unit=%q err=%v systemd=%v inventory=%v rollback=%v",
+			unit, err, errors.Is(err, os.ErrNotExist), errors.Is(err, sys.atJobsErr), errors.Is(err, sys.removeAtErr))
+	}
+}
+
 func TestScheduleRejectsUnverifiableAtSubmission(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

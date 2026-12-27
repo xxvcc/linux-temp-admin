@@ -491,10 +491,11 @@ func namedSpoolArtifacts(directories []string, name string) ([]string, error) {
 		if err == nil {
 			path := filepath.Join(directory, name)
 			// Cronie stores user files in the parent of Debian and openSUSE
-			// spool directories. Only an actual configured directory is
-			// structural. Files and symlinks at those names remain evidence.
+			// spool directories. Debian's atspool holds output beside atjobs
+			// and must not be scanned as a queue. Only real directories count.
+			atOutput := name == "atspool" && slices.Contains(atSpoolDirectories, filepath.Join(directory, "atjobs"))
 			structural := st.Mode&unix.S_IFMT == unix.S_IFDIR &&
-				(slices.Contains(directories, path) || slices.Contains(atSpoolDirectories, path))
+				(atOutput || slices.Contains(directories, path) || slices.Contains(atSpoolDirectories, path))
 			if !structural {
 				artifacts = append(artifacts, path)
 			}

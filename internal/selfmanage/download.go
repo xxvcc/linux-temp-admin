@@ -40,7 +40,22 @@ type downloadPolicy struct {
 	allowRedirects      bool
 }
 
-type downloadPolicyContextKey struct{}
+// net/http parses Location before CheckRedirect and skips the callback for
+// some 3xx responses. Hide Location from the client so downloadOnce receives
+// the original HTTP status even when Location is malformed.
+type mirrorTransport struct{ base http.RoundTripper }
+
+func (t mirrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if resp != nil {
+		resp.Header.Del("Location")
+	}
+	return resp, err
+}
 
 func (m *Manager) download(url string, max int64) ([]byte, error) {
 	return m.downloadContextWithPolicy(context.Background(), url, max, maxDownloadAttempts, downloadPolicy{
@@ -117,16 +132,19 @@ func (m *Manager) downloadOnce(ctx context.Context, url string, max int64, polic
 	if !validate.UpgradeURL(url) {
 		return nil, false, fmt.Errorf("unsafe or invalid URL: %s", RedactedURL(url))
 	}
-	ctx = context.WithValue(ctx, downloadPolicyContextKey{}, policy)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("cannot construct request for %s", RedactedURL(url))
+	}
+	client := *m.Client
+	if !policy.allowRedirects {
+		client.Transport = mirrorTransport{base: client.Transport}
 	}
 	// Only an explicit operator-selected URL may opt its initial address into the
 	// private/reserved exception. Compiled-in mirror and GitHub requests do not;
 	// every redirect clears the exception regardless of source.
 	m.allowPrivateDial.Store(policy.allowPrivateInitial)
-	resp, err := m.Client.Do(req)
+	resp, err := client.Do(req)
 	// Do has completed every dial (including redirects). Do not leave this
 	// exception enabled while a response body is processed or between retries.
 	m.allowPrivateDial.Store(false)
@@ -139,6 +157,9 @@ func (m *Manager) downloadOnce(ctx context.Context, url string, max int64, polic
 		return nil, true, markTransportFailure(safeErr)
 	}
 	defer resp.Body.Close()
+	if !policy.allowRedirects && resp.StatusCode/100 == 3 {
+		return nil, false, fmt.Errorf("request to %s failed: official mirror endpoints must not redirect", redactedURLOrigin(url))
+	}
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("request to %s returned status %d", redactedURLOrigin(url), resp.StatusCode)
 		return nil, retryableHTTPStatus(resp.StatusCode), markTransportFailure(err)

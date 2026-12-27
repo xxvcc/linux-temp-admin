@@ -698,3 +698,73 @@ esac`)
 		t.Fatalf("removed jobs = %q, err=%v", got, err)
 	}
 }
+
+func TestRemoveAtJobsForPreservesMixedRevokeJob(t *testing.T) {
+	for _, mode := range []string{"cancel", "rollback"} {
+		for _, mixedOn := range []string{"inventory", "recheck"} {
+			t.Run(mode+"/"+mixedOn, func(t *testing.T) {
+				dir := t.TempDir()
+				t.Setenv("PATH", dir)
+				s := newScheduler(t.TempDir(), realSystem{})
+				target := s.RevokeCommand("xxvcc-a1", 1001, testGeneration)
+				other := s.RevokeCommand("xxvcc-b2", 1002, strings.Repeat("b", 32))
+				removed := filepath.Join(dir, "removed")
+				writeCommand(t, dir, "atq", "printf '42 x\\n'")
+				script := "printf '%s\\n' '# atrun uid=0 gid=0' 'unset TZ' '" + target + "'\n"
+				if mixedOn == "recheck" {
+					first := filepath.Join(dir, "first")
+					script += "if [ ! -f '" + first + "' ]; then : > '" + first + "'; exit 0; fi\n"
+				}
+				writeCommand(t, dir, "at", script+"printf '%s\\n' '"+other+"'")
+				writeCommand(t, dir, "atrm", ": > '"+removed+"'")
+				var err error
+				if mode == "rollback" {
+					err = s.Sys.RemoveAtJobsFor(target)
+				} else {
+					err = s.Cancel("xxvcc-a1", "at:42")
+				}
+				if err == nil || !strings.Contains(err.Error(), "42") || !strings.Contains(err.Error(), "multiple revoke") {
+					t.Errorf("got %v, want conflict identifying job 42", err)
+				}
+				if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+					t.Fatalf("mixed job reached atrm: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestAtBodyRevokeOwnership(t *testing.T) {
+	s := newScheduler(t.TempDir(), &fakeSystem{})
+	const name = "xxvcc-a1"
+	legacy := s.revokeAtNeedle(name)
+	forced := legacy + " --force --confirm-force " + name
+	current := s.RevokeCommand(name, 1001, testGeneration)
+	other := s.revokeAtNeedle("xxvcc-b2")
+	prologue := "#!/bin/sh\n# atrun uid=0 gid=0\numask 22\nLANG=C; export LANG\ncd / || {\n exit 1\n}\nunset TZ\n"
+	for _, tc := range []struct {
+		name, body      string
+		match, conflict bool
+	}{
+		{"legacy", legacy, true, false},
+		{"forced", forced, true, false},
+		{"current", current, true, false},
+		{"comment", "# revoke --user xxvcc-b2 --yes\n" + current, true, false},
+		{"unrelated mixed job", other + "\n" + s.revokeAtNeedle("xxvcc-c3"), false, false},
+		{"other first", other + "\n" + legacy, false, true},
+		{"other last", forced + "\n" + other, false, true},
+		{"other installation", current + "\n/opt/linux-temp-admin revoke --user xxvcc-b2 --yes", false, true},
+		{"other malformed", current + "\n" + other + " --unknown", false, true},
+		{"other generation", current + "\n" + s.RevokeCommand(name, 1001, strings.Repeat("b", 32)), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			match, err := atBodyHasKnownRevoke(prologue+tc.body+"\n", s.InstallPath, name)
+			if match != tc.match || (err != nil) != tc.conflict {
+				t.Fatalf("match=%v error=%v", match, err)
+			}
+		})
+	}
+	if match, err := atBodyHasExactCommand(prologue+legacy+"\n"+other, current); match || err != nil {
+		t.Fatalf("unrelated mixed job affected exact rollback: match=%v err=%v", match, err)
+	}
+}

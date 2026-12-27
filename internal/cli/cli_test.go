@@ -80,7 +80,7 @@ var (
 // registry points at a temp dir. Collaborators that only the mutating paths need
 // (Users/Sudoers/Scheduler/Selfmanage) are left nil; the tests here exercise
 // dispatch, prompts, and guard paths that return before any mutation.
-func newTestApp(t *testing.T, in string) (*App, *bytes.Buffer, *bytes.Buffer) {
+func newTestApp(t testing.TB, in string) (*App, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
 	dir := t.TempDir()
 	var out, errb bytes.Buffer
@@ -162,7 +162,7 @@ func waitForOpenFileDescriptors(t *testing.T, path string, want int) {
 	}
 }
 
-func requireRootRegistryFixture(t *testing.T) {
+func requireRootRegistryFixture(t testing.TB) {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("root-owned Registry fixtures are covered by required Root integration")
@@ -212,7 +212,7 @@ func setTestRegistryRecord(t *testing.T, a *App, rec registry.Record) {
 	}
 }
 
-func reserveTestIdentity(t *testing.T, a *App, uid int) {
+func reserveTestIdentity(t testing.TB, a *App, uid int) {
 	t.Helper()
 	if uid <= 0 {
 		return
@@ -2710,15 +2710,12 @@ func TestGeneratedInviteReachesDependencyGateWithoutID(t *testing.T) {
 // appear when stdin is not a terminal — which is deterministic, unlike trying to
 // reproduce the spin with a necessarily-finite input.
 func TestInviteSkipsHoursPromptOnNonTTYStdin(t *testing.T) {
-	a, _, errb := newTestApp(t, "n\nn\nn\n")
-	a.StdinIsTTY = func() bool { return false } // non-TTY stdin, TTY stdout (the default)
-	a.SSHDConfig = func(string) (*sysinfo.SSHDConfig, error) {
-		return sysinfo.ParseSSHD("pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys\n"), nil
+	a, out, errb := invitePlanningApp(t, "n\nn\nn\nn\n", false)
+	// Keep automatic expiry on so only the non-TTY check skips the lifetime prompt.
+	rc := a.invite([]string{"--user", "xxvcc-a1", "--host", "192.0.2.1", "--port", "22", "--no-sudo", "--auto-revoke"})
+	if rc != 0 || !strings.Contains(out.String(), "expires-in=24h") || !strings.Contains(errb.String(), "Type YES to confirm") {
+		t.Fatalf("did not reach confirmation with default expiry: rc=%d out=%s err=%s", rc, out, errb)
 	}
-	// --no-sudo/--no-auto-revoke suppress those prompts; the key verifies so
-	// planLogin is silent; the confirmation reads "n" (not YES) and cancels before
-	// any account is created. What matters is only that the hours prompt never ran.
-	a.invite([]string{"--user", "xxvcc-a1", "--host", "1.2.3.4", "--no-sudo", "--no-auto-revoke"})
 	for _, s := range []string{"有效期", "Lifetime in hours"} {
 		if strings.Contains(errb.String(), s) {
 			t.Errorf("hours prompt appeared on a non-TTY stdin (would spin on an unbounded stream):\n%s", errb.String())

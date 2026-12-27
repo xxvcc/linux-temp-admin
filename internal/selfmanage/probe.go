@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/xxvcc/linux-temp-admin/internal/executil"
-	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
 	"github.com/xxvcc/linux-temp-admin/internal/validate"
 	"golang.org/x/sys/unix"
 )
@@ -24,8 +23,8 @@ func (m *Manager) probeVersion(bin []byte) (string, error) {
 	// The install dir must be root-owned and not group/world-writable before we
 	// write+exec a temp binary in it (a writable dir could let a local user swap
 	// the temp between close and exec).
-	if err := fsutil.RootSafeDir(dir); err != nil {
-		return "", fmt.Errorf("install dir unsafe: %w", err)
+	if err := ensureInstallDir(dir); err != nil {
+		return "", err
 	}
 	// RootSafeDir and CreateTemp resolve dir separately, and this is the one
 	// privileged write+exec in the tree that works by name rather than through a

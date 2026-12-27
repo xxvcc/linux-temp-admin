@@ -504,30 +504,55 @@ func TestFetchReleaseManifestValidatesPinnedRouting(t *testing.T) {
 	}
 }
 
+type redirectBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *redirectBody) Close() error { b.closed = true; return nil }
+
 func TestOfficialMirrorRedirectIsPolicyFailure(t *testing.T) {
-	m := New("/tmp/none", 16)
-	requests := 0
-	m.RetryDelay = 0
-	m.Client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		requests++
-		header := make(http.Header)
-		header.Set("Location", "https://cdn.example.invalid/linux-temp-admin/latest.json")
-		return &http.Response{
-			StatusCode: http.StatusFound,
-			Header:     header,
-			Body:       io.NopCloser(strings.NewReader("redirect")),
-			Request:    req,
-		}, nil
-	})
-	_, err := m.FetchReleaseManifest(
-		"https://dl.ll.cd/linux-temp-admin/latest.json",
-		"https://dl.ll.cd/linux-temp-admin",
-	)
-	if err == nil || IsTransportFailure(err) {
-		t.Fatalf("official mirror redirect err=%v transport=%v, want policy failure", err, IsTransportFailure(err))
-	}
-	if requests != 1 {
-		t.Fatalf("official mirror redirect made %d requests, want 1", requests)
+	const root = "https://dl.ll.cd/linux-temp-admin"
+	for _, tc := range []struct {
+		name     string
+		status   int
+		location string
+	}{
+		{"redirect", http.StatusFound, "https://cdn.example.invalid/latest.json?secret"},
+		{"missing location", http.StatusFound, ""},
+		{"invalid location", http.StatusFound, "/%zz?secret"},
+		{"multiple choices", http.StatusMultipleChoices, ""},
+		{"not modified", http.StatusNotModified, ""},
+		{"other 3xx", 399, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New("/tmp/none", 16)
+			m.RetryDelay = 0
+			for _, manifest := range []bool{true, false} {
+				requests := 0
+				body := &redirectBody{Reader: strings.NewReader("redirect")}
+				m.Client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					requests++
+					header := make(http.Header)
+					if tc.location != "" {
+						header.Set("Location", tc.location)
+					}
+					return &http.Response{StatusCode: tc.status, Header: header, Body: body, Request: req}, nil
+				})
+				var err error
+				if manifest {
+					_, err = m.FetchReleaseManifest(root+"/latest.json", root)
+				} else {
+					_, err = m.PrepareMirrorReleaseUpgrade(root+"/v2.8.0", "linux-temp-admin-linux-amd64", "2.8.0")
+				}
+				if err == nil || IsTransportFailure(err) || strings.Contains(err.Error(), "secret") {
+					t.Errorf("manifest=%t: err=%v, want redacted policy failure", manifest, err)
+				}
+				if requests != 1 || !body.closed {
+					t.Errorf("manifest=%t: requests=%d closed=%t, want one closed response", manifest, requests, body.closed)
+				}
+			}
+		})
 	}
 }
 

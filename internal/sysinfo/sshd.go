@@ -101,10 +101,18 @@ func ParseSSHD(out string) *SSHDConfig {
 	// parse into a false "login accepted" verdict.
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) == 0 {
 			continue
 		}
 		key := strings.ToLower(fields[0])
+		// Keep missing listener values visible to port detection. Dropping
+		// one could make a partial listener set look authoritative.
+		if len(fields) == 1 {
+			if key == "listenaddress" || key == "port" {
+				c.vals[key] = append(c.vals[key], "")
+			}
+			continue
+		}
 		c.vals[key] = append(c.vals[key], fields[1:]...)
 	}
 	return c

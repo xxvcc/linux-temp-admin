@@ -14,7 +14,6 @@ import (
 	"github.com/xxvcc/linux-temp-admin/internal/registry"
 	"github.com/xxvcc/linux-temp-admin/internal/selfmanage"
 	"github.com/xxvcc/linux-temp-admin/internal/table"
-	"github.com/xxvcc/linux-temp-admin/internal/user"
 	"github.com/xxvcc/linux-temp-admin/internal/validate"
 )
 
@@ -66,32 +65,7 @@ func (a *App) status(args []string) int {
 		managed := false
 		identity := "unregistered"
 		if found {
-			switch classifyRegisteredAccount(rec, pw, true, nil) {
-			case registeredActive:
-				managed, identity = true, "generation-bound"
-			case registeredFirstFieldWitness:
-				managed, identity = true, "generation-bound-first-field-compat"
-			case registeredRecoveryBound:
-				identity = "deletion-recovery-bound"
-			case registeredQuarantine:
-				identity = "quarantined"
-			case registeredRecoveryManual:
-				identity = "deletion-recovery-manual"
-			case registeredLegacyIdentity:
-				identity = "legacy-unverified"
-			case registeredPending:
-				identity = "pending"
-			case registeredUIDMismatch:
-				identity = "uid-mismatch"
-			case registeredGIDMismatch:
-				identity = "gid-mismatch"
-			case registeredMarkerMismatch:
-				identity = "generation-marker-mismatch"
-			case registeredHomeMismatch:
-				identity = "home-mismatch"
-			default:
-				identity = "unverified"
-			}
+			managed, identity = statusIdentity(classifyRegisteredAccount(rec, pw, true, nil))
 		}
 		a.printf("user=%s uid=%d gid=%d home=%s shell=%s managed=%v identity=%s",
 			pw.Name, pw.UID, pw.GID, pw.Home, pw.Shell, managed, identity)
@@ -113,6 +87,36 @@ func (a *App) status(args []string) int {
 	}
 	a.printf("%s", a.usersView(recs, false))
 	return 0
+}
+
+// statusIdentity preserves the managed and identity fields of status --user.
+func statusIdentity(state registeredAccountState) (bool, string) {
+	switch state {
+	case registeredActive:
+		return true, "generation-bound"
+	case registeredFirstFieldWitness:
+		return true, "generation-bound-first-field-compat"
+	case registeredRecoveryBound:
+		return false, "deletion-recovery-bound"
+	case registeredQuarantine:
+		return false, "quarantined"
+	case registeredRecoveryManual:
+		return false, "deletion-recovery-manual"
+	case registeredLegacyIdentity:
+		return false, "legacy-unverified"
+	case registeredPending:
+		return false, "pending"
+	case registeredUIDMismatch:
+		return false, "uid-mismatch"
+	case registeredGIDMismatch:
+		return false, "gid-mismatch"
+	case registeredMarkerMismatch:
+		return false, "generation-marker-mismatch"
+	case registeredHomeMismatch:
+		return false, "home-mismatch"
+	default:
+		return false, "unverified"
+	}
 }
 
 // statusRegistration distinguishes the original request from read-only
@@ -221,9 +225,8 @@ func (a *App) userCells(r registry.Record) []string {
 	yn := func(value bool) string {
 		return a.P.M(map[bool]string{true: "是", false: "否"}[value], map[bool]string{true: "yes", false: "no"}[value])
 	}
-	pw, exists, err := a.lookupUser(r.User)
 	var state string
-	switch classifyRegisteredAccount(r, pw, exists, err) {
+	switch a.observeAccount(r).state {
 	case registeredActive:
 		state = a.P.M("在册", "active")
 	case registeredFirstFieldWitness:
@@ -316,7 +319,10 @@ func appendWrappedLine(out *strings.Builder, maxWidth int, prefix, value string)
 		maxWidth = 1
 	}
 	prefixWidth := table.Width(prefix)
-	if prefixWidth > maxWidth || (value != "" && prefixWidth == maxWidth) {
+	// A label can leave one column for a two-column character. Move the
+	// value to its own line before takeDisplayWidth substitutes a question mark.
+	first, _ := utf8.DecodeRuneInString(value)
+	if prefixWidth > maxWidth || (value != "" && prefixWidth+table.Width(string(first)) > maxWidth) {
 		meaningfulPrefix := strings.TrimLeft(prefix, " ")
 		wrote := appendWrappedChunks(out, maxWidth, meaningfulPrefix)
 		wrote = appendWrappedChunks(out, maxWidth, value) || wrote
@@ -336,7 +342,7 @@ func appendWrappedLine(out *strings.Builder, maxWidth int, prefix, value string)
 			return
 		}
 		value = rest
-		if table.Width("   ") < maxWidth {
+		if maxWidth >= 5 { // three spaces and room for a wide rune
 			prefix = "   "
 		} else {
 			prefix = ""
@@ -378,65 +384,6 @@ func takeDisplayWidth(value string, maxWidth int) (string, string) {
 		}
 	}
 	return value[:end], value[end:]
-}
-
-type registeredAccountState uint8
-
-const (
-	registeredMissing registeredAccountState = iota
-	registeredUnknown
-	registeredRecoveryAbsent
-	registeredRecoveryBound
-	registeredQuarantine
-	registeredRecoveryManual
-	registeredPending
-	registeredIdentityUnverified
-	registeredLegacyIdentity
-	registeredUIDMismatch
-	registeredGIDMismatch
-	registeredMarkerMismatch
-	registeredHomeMismatch
-	registeredFirstFieldWitness
-	registeredActive
-)
-
-func classifyRegisteredAccount(rec registry.Record, pw user.Passwd, exists bool, lookupErr error) registeredAccountState {
-	switch {
-	case lookupErr != nil:
-		return registeredUnknown
-	case rec.DeletionStarted && !exists:
-		return registeredRecoveryAbsent
-	case rec.QuarantineUntil != "" && rec.DeletionStarted && rec.IdentityBound && deletionRecordMatchesPasswd(rec, pw):
-		return registeredQuarantine
-	case rec.DeletionStarted && rec.IdentityBound && deletionRecordMatchesPasswd(rec, pw):
-		return registeredRecoveryBound
-	case rec.DeletionStarted:
-		return registeredRecoveryManual
-	case !exists:
-		return registeredMissing
-	case !validate.AccountID(pw.UID) || !validate.AccountID(pw.GID):
-		return registeredIdentityUnverified
-	case rec.Pending:
-		return registeredPending
-	case !rec.IdentityBound && user.IsLegacyManagedEntry(pw):
-		return registeredLegacyIdentity
-	case !validate.AccountID(rec.UID):
-		return registeredIdentityUnverified
-	case pw.UID != rec.UID:
-		return registeredUIDMismatch
-	case rec.SequentialID && pw.GID != rec.UID:
-		return registeredGIDMismatch
-	case !rec.IdentityBound:
-		return registeredMarkerMismatch
-	case !user.MatchesManagedGeneration(pw, rec.Generation):
-		return registeredMarkerMismatch
-	case !validate.ManagedHome(rec.User, pw.Home):
-		return registeredHomeMismatch
-	case !user.HasTrailingGenerationWitness(pw, rec.Generation):
-		return registeredFirstFieldWitness
-	default:
-		return registeredActive
-	}
 }
 
 // manageUsers is the menu's one screen for the temporary accounts: it shows the

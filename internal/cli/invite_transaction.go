@@ -305,9 +305,32 @@ func (tx *inviteTransaction) clearReusedUsername() bool {
 
 func (tx *inviteTransaction) reserveAndCreatePendingIdentity() bool {
 	a := tx.a
-	// Reserve and durably burn an identity above every currently allocated local UID
-	// and GID. The registry sequence commits before useradd: a crash may waste a
-	// number, but this tool never reuses it for another account generation.
+	if !tx.reservePendingIdentity() {
+		return false
+	}
+	if err := tx.createPendingIdentity(); err != nil {
+		return tx.failf("%s: %v", a.P.M("创建用户失败", "create user failed"), err)
+	}
+
+	// CreatePendingIdentityWithID verified the returned UID/GID against the
+	// reservation. Record the observed UID before promoting the pending marker
+	// so older binaries still refuse deletion if this process stops here.
+	tx.rec.UID = tx.pw.UID
+	if err := a.Registry.Record(tx.rec); err != nil {
+		return tx.failf("%s: %v", a.P.M("登记新账号身份失败", "recording the new account identity failed"), err)
+	}
+	// An expired account blocks both keys and passwords throughout the drain
+	// and credential setup. Only the final activation installs its lifetime.
+	if err := a.Users.DisableLogin(tx.username); err != nil {
+		return tx.failf("%s: %v", a.P.M("建立新账号的安全失效状态失败", "establishing the new account's fail-closed login state failed"), err)
+	}
+	return true
+}
+
+// reservePendingIdentity commits the UID/GID sequence and the pending row
+// before useradd. A failed invite may waste a number but cannot reuse it.
+func (tx *inviteTransaction) reservePendingIdentity() bool {
+	a := tx.a
 	minimumID, maximumID, err := a.identityAllocationRange()
 	if err != nil {
 		return tx.failf("%s: %v", a.P.M("无法确定安全的 UID/GID 分配范围", "cannot determine a safe UID/GID allocation range"), err)
@@ -319,136 +342,94 @@ func (tx *inviteTransaction) reserveAndCreatePendingIdentity() bool {
 	tx.identityIsolationReady = identityIsolationReady
 	tx.rec.UID = reservedID
 	tx.rec.SequentialID = true
-	// Persist the account intent before useradd. A kill or power loss after account
-	// creation must leave a registry witness even if no sudo/sshd/schedule artifact
-	// exists. The reserved UID is already known and is verified against passwd as
-	// soon as the helper returns.
-	// A DurabilityError means AtomicWriteFileAt already renamed the new registry
-	// into place and only the directory fsync failed: the row IS on disk while
-	// Record reports failure. Adopting it before failing is what lets rollback
-	// release it. Even a failed Record may have committed its pending row.
-	// Every other module
-	// that writes through this primitive handles the same case explicitly.
-	recordErr := a.Registry.Record(tx.rec)
-	if recordErr != nil {
-		var committed *fsutil.DurabilityError
-		if !errors.As(recordErr, &committed) {
-			return tx.failf("%s: %v", a.P.M("登记账号创建意图失败", "recording account creation intent failed"), recordErr)
-		}
-	}
-	// This cleanup was registered first, so reverse-order rollback runs it last,
-	// after account deletion. If deletion failed, retain the row for recovery.
-	tx.cleanups = append(tx.cleanups, func() error {
-		var unconfirmed []error
-		if !tx.sudoRemovalConfirmed {
-			unconfirmed = append(unconfirmed, fmt.Errorf("sudo removal is unconfirmed; keeping registry record"))
-		}
-		if !tx.sshdRemovalConfirmed {
-			unconfirmed = append(unconfirmed, fmt.Errorf("sshd removal is unconfirmed; keeping registry record"))
-		}
-		if !tx.accountCleanupConfirmed {
-			unconfirmed = append(unconfirmed, fmt.Errorf("account artifact cleanup is unconfirmed; keeping registry record"))
-		}
-		if err := errors.Join(unconfirmed...); err != nil {
-			return err
-		}
-		exists, err := user.Exists(tx.username)
-		if err != nil {
-			return err
-		}
-		if exists {
-			return fmt.Errorf("account still exists; keeping registry record")
-		}
-		if err := a.releaseRegistryAfterCleanup(tx.username); err != nil {
-			return err
-		}
-		// Only now that the account is provably gone is the scheduled fallback safe
-		// to remove, the same rule revoke states when it deliberately leaves the
-		// task armed on a failed teardown. Cancelling earlier destroyed the one
-		// mechanism that would have retried this cleanup: rollbackInviteAccount may
-		// only delete when both grant removals are confirmed, so a rollback that
-		// retains a disabled account used to leave it with a stale sudo drop-in and
-		// nothing scheduled to come back for it.
-		if tx.autoScheduled {
-			return a.Scheduler.Cancel(tx.username, tx.autoUnit)
-		}
-		return nil
-	})
-	if recordErr != nil {
-		// Committed but not durable. The row and its release cleanup are registered
-		// above, so rollback can now let it go; the transaction still fails, because
-		// a registry this tool cannot prove is on stable storage is not a witness it
-		// may rely on for anything that follows.
-		return tx.failf("%s: %v", a.P.M("登记账号创建意图失败", "recording account creation intent failed"), recordErr)
-	}
 
-	// useradd can create the account before reporting an error. Close the
-	// registry-removal gate before invoking it. CreatePendingIdentityWithID returns a
-	// nonzero passwd snapshot with errors that happen after it has proved the full
-	// pending identity, allowing this transaction to attempt the same fail-closed
-	// rollback instead of discarding evidence it already captured.
-	tx.accountCleanupConfirmed = false
-	pw, err := a.Users.CreatePendingIdentityWithID(tx.username, resolveShell(), tx.generation, reservedID)
-	if err != nil && errors.Is(err, user.ErrAccountCreationNotStarted) {
-		// No account helper ran, so there is no ambiguous partial account identity to
-		// recover. The last registry cleanup still confirms local absence before it
-		// releases the creation-intent row.
-		tx.accountCleanupConfirmed = true
-		return tx.failf("%s: %v", a.P.M("创建用户失败", "create user failed"), err)
+	// A directory fsync failure leaves the renamed row visible. Register its
+	// cleanup in that case too, but never proceed without a durable intent.
+	err = a.Registry.Record(tx.rec)
+	var committed *fsutil.DurabilityError
+	if err == nil || errors.As(err, &committed) {
+		// Registered first so rollback releases the row and task last.
+		tx.cleanups = append(tx.cleanups, tx.releaseRegistryAndCancelTask)
 	}
-	if err != nil && pw.Name == "" {
-		// useradd ran but no passwd identity survived. It may still have committed
-		// the reserved private group or subordinate-ID ranges, so convert the durable
-		// pending intent into deletion recovery before touching those artifacts.
-		cleanupErr := a.reconcileAbsentSequentialCreation(tx.rec)
-		if cleanupErr == nil {
-			tx.accountCleanupConfirmed = true
-		}
-		return tx.failf("%s: %v", a.P.M("创建用户失败", "create user failed"), errors.Join(err, cleanupErr))
-	}
-	// Keep a separately named rollback witness. A failed MarkManagedExpected call
-	// may return a zero Passwd even after usermod partially ran; overwriting this
-	// value would discard the last complete identity that this transaction proved.
-	tx.pw = pw
-	tx.rollbackIdentity = pw
-	tx.cleanups = append(tx.cleanups, func() error {
-		var causes []error
-		if !tx.sudoRemovalConfirmed {
-			causes = append(causes, fmt.Errorf("sudo removal is unconfirmed; account disabled and retained"))
-		}
-		if !tx.sshdRemovalConfirmed {
-			causes = append(causes, fmt.Errorf("sshd removal is unconfirmed; account disabled and retained"))
-		}
-		mayDelete := tx.sudoRemovalConfirmed && tx.sshdRemovalConfirmed
-		cleanupErr := errors.Join(errors.Join(causes...), a.rollbackInviteAccount(tx.username, tx.rec, tx.rollbackIdentity, mayDelete, tx.loginActivationStarted))
-		if cleanupErr == nil {
-			tx.accountCleanupConfirmed = true
-		}
-		return cleanupErr
-	})
 	if err != nil {
-		return tx.failf("%s: %v", a.P.M("创建用户失败", "create user failed"), err)
-	}
-
-	tx.rec.UID = tx.pw.UID
-	// Persist the UID while the passwd entry still carries PendingGECOS. An older
-	// binary ignores the appended Pending field, but it does understand that this
-	// is not the managed marker and therefore refuses deletion. Once this write is
-	// durable, changing the marker is safe even for that older binary.
-	if err := a.Registry.Record(tx.rec); err != nil {
-		return tx.failf("%s: %v", a.P.M("登记新账号身份失败", "recording the new account identity failed"), err)
-	}
-	// Put an account-level login gate in place before any deferred work is
-	// drained, the pending marker is promoted, or a credential is installed.
-	// useradd's initial password lock is not enough for a key-based account: a
-	// public key bypasses that lock, while an account expiry is enforced for both
-	// key and password authentication. If this process is killed at any later
-	// setup boundary, the account therefore remains unusable until a subsequent
-	// successful invite installs its requested lifetime below.
-	if err := a.Users.DisableLogin(tx.username); err != nil {
-		return tx.failf("%s: %v", a.P.M("建立新账号的安全失效状态失败", "establishing the new account's fail-closed login state failed"), err)
+		return tx.failf("%s: %v", a.P.M("登记账号创建意图失败", "recording account creation intent failed"), err)
 	}
 	return true
+}
+
+func (tx *inviteTransaction) createPendingIdentity() error {
+	// useradd may create an account even when it reports failure. Block
+	// registry removal until we can account for any partial creation.
+	tx.accountCleanupConfirmed = false
+	pw, err := tx.a.Users.CreatePendingIdentityWithID(tx.username, resolveShell(), tx.generation, tx.rec.UID)
+	if errors.Is(err, user.ErrAccountCreationNotStarted) {
+		// No helper ran. Registry cleanup still checks local absence.
+		tx.accountCleanupConfirmed = true
+		return err
+	}
+	if err != nil && pw.Name == "" {
+		// Even without a proved passwd snapshot, useradd may have committed
+		// a private group or subordinate IDs. Reconcile only after proving absence.
+		cleanupErr := tx.a.reconcileAbsentSequentialCreation(tx.rec)
+		tx.accountCleanupConfirmed = cleanupErr == nil
+		return errors.Join(err, cleanupErr)
+	}
+
+	// Save the snapshot and arm rollback even on a post-create error. A
+	// later failed marker promotion must not erase the last proved identity.
+	tx.pw = pw
+	tx.rollbackIdentity = pw
+	tx.cleanups = append(tx.cleanups, tx.undoAccountCreation)
+	return err
+}
+
+func (tx *inviteTransaction) undoAccountCreation() error {
+	var causes []error
+	if !tx.sudoRemovalConfirmed {
+		causes = append(causes, fmt.Errorf("sudo removal is unconfirmed; account disabled and retained"))
+	}
+	if !tx.sshdRemovalConfirmed {
+		causes = append(causes, fmt.Errorf("sshd removal is unconfirmed; account disabled and retained"))
+	}
+	mayDelete := tx.sudoRemovalConfirmed && tx.sshdRemovalConfirmed
+	err := tx.a.rollbackInviteAccount(tx.username, tx.rec, tx.rollbackIdentity, mayDelete, tx.loginActivationStarted)
+	cleanupErr := errors.Join(errors.Join(causes...), err)
+	if cleanupErr == nil {
+		tx.accountCleanupConfirmed = true
+	}
+	return cleanupErr
+}
+
+func (tx *inviteTransaction) releaseRegistryAndCancelTask() error {
+	var unconfirmed []error
+	if !tx.sudoRemovalConfirmed {
+		unconfirmed = append(unconfirmed, fmt.Errorf("sudo removal is unconfirmed; keeping registry record"))
+	}
+	if !tx.sshdRemovalConfirmed {
+		unconfirmed = append(unconfirmed, fmt.Errorf("sshd removal is unconfirmed; keeping registry record"))
+	}
+	if !tx.accountCleanupConfirmed {
+		unconfirmed = append(unconfirmed, fmt.Errorf("account artifact cleanup is unconfirmed; keeping registry record"))
+	}
+	if err := errors.Join(unconfirmed...); err != nil {
+		return err
+	}
+	exists, err := user.Exists(tx.username)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("account still exists; keeping registry record")
+	}
+	if err := tx.a.releaseRegistryAfterCleanup(tx.username); err != nil {
+		return err
+	}
+	// Keep the scheduled fallback armed until the account and grants are
+	// confirmed gone and the registry release has succeeded.
+	if tx.autoScheduled {
+		return tx.a.Scheduler.Cancel(tx.username, tx.autoUnit)
+	}
+	return nil
 }
 
 func (tx *inviteTransaction) drainAndFinalizeIdentity() bool {

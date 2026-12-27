@@ -41,6 +41,21 @@ func TestAppendWrappedLineReplacesUnrenderableWideRune(t *testing.T) {
 	}
 }
 
+func TestAppendWrappedLineKeepsWideRunesWhenLabelOrIndentWouldCrowdThem(t *testing.T) {
+	for width := 2; width <= 14; width++ {
+		var out strings.Builder
+		appendWrappedLine(&out, width, "   状态=", "隔离待删")
+		if strings.Join(strings.Fields(out.String()), "") != "状态=隔离待删" {
+			t.Errorf("width %d lost text in %q", width, out.String())
+		}
+		for line := range strings.SplitSeq(out.String(), "\n") {
+			if table.Width(line) > width {
+				t.Errorf("width %d exceeded by %q", width, line)
+			}
+		}
+	}
+}
+
 func TestUsersViewFitsNarrowTerminal(t *testing.T) {
 	a := &App{
 		P:            i18n.Printer{Lang: i18n.EN},

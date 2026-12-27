@@ -24,7 +24,7 @@ func TestDoctorDoesNotSuggestCompactForPendingDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.LookupUser = func(string) (user.Passwd, bool, error) { return user.Passwd{}, false, nil }
-	a.doctorRegisteredAccountIdentity(rec)
+	a.doctorRegisteredAccountIdentity(a.observeAccount(rec))
 	if got := errb.String(); !strings.Contains(got, "use revoke") || strings.Contains(got, "--compact") {
 		t.Fatalf("conflicting recovery advice: %q", got)
 	}
@@ -270,6 +270,12 @@ func TestNineFieldLegacyStatusAndDoctorNameTheManualRecoveryCommand(t *testing.T
 	if rc := a.doctor(nil); rc != 1 {
 		t.Fatalf("doctor rc = %d, want legacy identity warning", rc)
 	}
+	if strings.Contains(errb.String(), "identity sequence") || strings.Contains(errb.String(), "identity-sequence") {
+		t.Fatalf("legacy registry should not require a sequence: %s", errb)
+	}
+	if _, err := os.Lstat(filepath.Join(a.Registry.Dir, "identity-sequence")); !os.IsNotExist(err) {
+		t.Fatalf("doctor changed legacy state: %v", err)
+	}
 	wantCommand := "linux-temp-admin revoke --user " + name + " --force"
 	if got := errb.String(); !strings.Contains(got, "legacy fixed identity marker") || !strings.Contains(got, wantCommand) {
 		t.Fatalf("doctor did not name nine-field recovery command %q: %q", wantCommand, got)
@@ -423,7 +429,7 @@ func TestQuarantinePreservesFinalizerWithoutPreservingGrants(t *testing.T) {
 	if keep, err := a.accountNeedsAutoRevoke(name); err != nil || !keep {
 		t.Errorf("quarantine must keep finalizer: keep=%v err=%v", keep, err)
 	}
-	a.doctorRegisteredAccountIdentity(rec)
+	a.doctorRegisteredAccountIdentity(a.observeAccount(rec))
 	if strings.Contains(out.String(), "a persistent task will") {
 		t.Error("doctor promised a finalizer before checking the scheduler")
 	}

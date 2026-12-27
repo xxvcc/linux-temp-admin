@@ -83,7 +83,7 @@ If the mirror index cannot be downloaded, GitHub Latest must also provide a sign
 
 Transport failures include DNS, TLS, timeout, HTTP, empty or oversized responses, and incomplete downloads. A mirror redirect, noncanonical manifest, SHA-256 mismatch, ed25519 verification failure, or version mismatch is not a transport failure and must not be hidden by changing sources.
 
-Official mirror files must be returned directly without redirects. GitHub Release CDN redirects remain HTTPS-only and must resolve to validated public addresses. Every download has connect and total timeouts, hard size limits, and bounded retries.
+Official mirror files must be returned directly without redirects. Any HTTP 3xx response stops the download without GitHub fallback, even if `Location` is missing or malformed. GitHub Release CDN redirects remain HTTPS-only and must resolve to validated public addresses. Every download has connect and total timeouts, hard size limits, and bounded retries.
 
 ## High-assurance first install
 
@@ -105,6 +105,8 @@ Do not obtain both the script and its "expected hash" from the same web page or 
 ```
 
 The upgrader follows the same mirror-first, complete-source, fail-closed policy as the installer. By default it replaces only an older version. Use `--force` only for a deliberate same-version reinstall, downgrade, or repair of an unreadable target.
+
+When run from another path, `upgrade` checks the standard installation directory and can create it safely before probing the candidate. If directory sync failed after replacement, check the filesystem. Retrying `install` or a routine `upgrade` syncs the parent again even when reusing the command. Special files such as FIFOs cannot be replaced with `--force`.
 
 With interactive `upgrade --force`, the first confirmation authorizes the download and signature check only. The command compares the installed and signed candidate versions and warns of a downgrade or incomplete version information before asking for separate installation approval. It checks the installed version again under the lifecycle lock and stops if the version state changed. `--yes` skips the prompts and retains the warnings and recheck. A routine upgrade reports a skipped downgrade separately from an already installed version.
 

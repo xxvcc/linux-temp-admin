@@ -108,22 +108,21 @@ func TestInstallFailsClosedOnTargetInspectionError(t *testing.T) {
 	}
 }
 
-func TestInstallRequiresForceForExistingSpecialFile(t *testing.T) {
+func TestInstallRefusesExistingSpecialFileEvenWithForce(t *testing.T) {
 	dir := rootDir(t)
 	path := filepath.Join(dir, "linux-temp-admin")
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m := &Manager{RequireHostMachine: allowAnyMachine, InstallPath: path}
-	if _, err := m.Install([]byte("candidate"), false); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("Install error = %v, want special-file refusal", err)
-	}
-	fi, err := os.Lstat(path)
-	if err != nil {
-		t.Fatalf("Install removed existing FIFO without force: %v", err)
-	}
-	if fi.Mode()&os.ModeNamedPipe == 0 {
-		t.Fatalf("Install replaced existing FIFO without force: mode=%v", fi.Mode())
+	for _, force := range []bool{false, true} {
+		wrote, err := m.Install([]byte("candidate"), force)
+		if wrote || err == nil || !strings.Contains(err.Error(), "not a regular file") || strings.Contains(err.Error(), "--force") {
+			t.Fatalf("force=%t: wrote=%t err=%v, want unconditional special-file refusal", force, wrote, err)
+		}
+		if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("force=%t: FIFO changed: %v, %v", force, fi, err)
+		}
 	}
 }
 
@@ -203,13 +202,35 @@ func TestInstallReportsVisibleReplacementOnDurabilityFailure(t *testing.T) {
 		return &fsutil.DurabilityError{Operation: "rename", Err: syscall.EIO}
 	}
 
-	installed, err := m.Install([]byte("new command"), false)
+	bin := newBinary("2.8.0")
+	installed, err := m.Install(bin, false)
 	var durability *fsutil.DurabilityError
 	if !installed || !errors.As(err, &durability) {
 		t.Fatalf("Install = installed=%v err=%v, want visible replacement plus DurabilityError", installed, err)
 	}
-	if b, readErr := os.ReadFile(m.InstallPath); readErr != nil || string(b) != "new command" {
+	if b, readErr := os.ReadFile(m.InstallPath); readErr != nil || !bytes.Equal(b, bin) {
 		t.Fatalf("visible replacement missing: content=%q err=%v", b, readErr)
+	}
+	before := statT(t, m.InstallPath)
+	m.syncDirectory = func(parent *os.File) error {
+		if parent.Name() != dir {
+			t.Fatalf("synced %q, want %q", parent.Name(), dir)
+		}
+		return syscall.EIO
+	}
+	if wrote, err := m.Install(bin, false); wrote || !errors.Is(err, syscall.EIO) || errors.As(err, &durability) {
+		t.Fatalf("retry with failed sync: wrote=%t err=%v, want sync failure without replacement", wrote, err)
+	}
+	candidate := &UpgradeCandidate{bin: bin, signedVersion: "2.8.0"}
+	if got, err := m.ApplyUpgrade(candidate, false); got.Replaced || !errors.Is(err, syscall.EIO) || errors.As(err, &durability) {
+		t.Fatalf("same-version retry with failed sync: result=%+v err=%v", got, err)
+	}
+	m.syncDirectory = nil
+	if wrote, err := m.Install(bin, false); wrote || err != nil {
+		t.Fatalf("retry after sync recovery: wrote=%t err=%v", wrote, err)
+	}
+	if after := statT(t, m.InstallPath); after.Ino != before.Ino {
+		t.Fatal("retry replaced the existing inode")
 	}
 }
 
@@ -318,13 +339,19 @@ func TestUpgradeVerifiesSignatureAndInstalls(t *testing.T) {
 	sig := ed25519.Sign(priv, bin)
 	srv := signedServer(t, bin, sig)
 
-	m := &Manager{RequireHostMachine: allowAnyMachine, InstallPath: filepath.Join(dir, "linux-temp-admin"), PublicKeys: []ed25519.PublicKey{pub}, Client: srv.Client(), MaxBytes: 1 << 20}
+	// An upgrade launched from a standalone binary may have no standard
+	// install directory yet. The candidate must be probed inside that directory.
+	installDir := filepath.Join(dir, "sbin")
+	m := &Manager{RequireHostMachine: allowAnyMachine, InstallPath: filepath.Join(installDir, "linux-temp-admin"), PublicKeys: []ed25519.PublicKey{pub}, Client: srv.Client(), MaxBytes: 1 << 20}
 	got, err := prepareAndApplyUpgrade(m, srv.URL+"/bin", srv.URL+"/sig", false)
 	if err != nil {
 		t.Fatalf("Upgrade: %v", err)
 	}
 	if got.Version != "2.0.1" || !got.Replaced {
 		t.Errorf("new result = %+v, want visible 2.0.1 replacement", got)
+	}
+	if err := fsutil.RootSafeDir(installDir); err != nil {
+		t.Fatalf("created install directory: %v", err)
 	}
 	if b, _ := os.ReadFile(m.InstallPath); string(b) != string(bin) {
 		t.Error("installed binary does not match the downloaded one")

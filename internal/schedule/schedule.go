@@ -30,8 +30,8 @@ type System interface {
 	HasAt() bool
 	// ScheduleAt queues command for the absolute, minute-aligned deadline and
 	// returns its canonical positive decimal job id. If it returns an error after
-	// an ambiguous submission, it first attempts to remove every queued job whose
-	// body contains that exact standalone command.
+	// an ambiguous submission, it first attempts to remove queued jobs whose
+	// sole revoke command matches exactly. Shared jobs are preserved and reported.
 	ScheduleAt(command string, deadline time.Time) (jobID string, err error)
 	// RemoveAtJobsFor removes queued jobs matching a known standalone revoke
 	// command. A full generation-bound selector only matches that exact job.
@@ -200,7 +200,7 @@ func (s *Scheduler) Schedule(user string, uid int, generation string, deadline t
 	}
 	unit, atErr := s.scheduleAt(user, uid, generation, deadline)
 	if atErr != nil && systemdErr != nil {
-		return "", fmt.Errorf("systemd: %w; at fallback: %v", systemdErr, atErr)
+		return "", fmt.Errorf("systemd: %w; at fallback: %w", systemdErr, atErr)
 	}
 	return unit, atErr
 }

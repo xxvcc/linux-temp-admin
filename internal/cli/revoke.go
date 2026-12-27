@@ -110,21 +110,24 @@ type revokeOptions struct {
 	confirmedIdentity       *revokeIdentitySnapshot
 }
 
-// revokeIdentitySnapshot binds an interactive full-name confirmation to the
-// stable account generation that was visible before the prompt. The account lock
-// is intentionally acquired only after human input, so the locked path must reject
-// a same-name replacement instead of applying the old confirmation to it. Current
-// trailing-witness identities may change their user-writable passwd fields while
-// the operator types; older identities remain byte-for-byte strict.
+// revokeIdentitySnapshot binds a full-name confirmation or uninstall plan
+// to the observed registry and passwd identity. An uninstall may also have
+// confirmed cleanup of an absent name, which cannot authorize a live revoke.
 type revokeIdentitySnapshot struct {
 	registered bool
 	record     registry.Record
 	passwd     user.Passwd
+	absent     bool
 }
 
 func (s *revokeIdentitySnapshot) matches(registered bool, record registry.Record, passwd user.Passwd, exists bool) bool {
-	return s != nil && exists && registered == s.registered && record == s.record &&
-		user.SameAccountIdentity(s.passwd, passwd)
+	if s == nil || registered != s.registered || record != s.record {
+		return false
+	}
+	if s.absent {
+		return !exists
+	}
+	return exists && user.SameAccountIdentity(s.passwd, passwd)
 }
 
 func legacyRecoveryAuthorized(identityBound bool, opts revokeOptions, stdinTTY bool) bool {
@@ -165,20 +168,23 @@ func (a *App) parseRevokeArgs(args []string) (revokeOptions, bool) {
 	return opts, true
 }
 
-// revokeLocked is the non-interactive form used by uninstall while it already
-// owns the lifecycle lock. The caller must supply --user and --yes.
-func (a *App) revokeLocked(args []string) int {
-	opts, ok := a.parseRevokeArgs(args)
-	if !ok {
+// revokeForUninstallLocked runs under the uninstall caller's lifecycle lock.
+// The confirmed plan covers cleanup for absent, unregistered names. It never
+// grants the interactive recovery authority of a manual invocation. Complete
+// deletion synchronously while the installed finalizer is still available.
+func (a *App) revokeForUninstallLocked(acc teardownAccount) int {
+	username := acc.name
+	if !validate.Username(username) {
+		a.errorf("%s", a.P.M("用户名不合法，拒绝删除："+username, "invalid username; refusing deletion: "+username))
 		return 1
 	}
-	if !opts.yes || !validate.Username(opts.username) {
-		a.errorf("%s", a.P.M("内部撤销必须提供合法用户名并禁用交互", "internal revoke requires a valid username and non-interactive confirmation"))
-		return 1
-	}
-	opts.liveConfirmed = true
-	opts.synchronousFinalization = true
-	return a.revokeOptionsLocked(opts)
+	return a.revokeOptionsLocked(revokeOptions{
+		username: username, yes: true, force: true, confirmForce: username,
+		liveConfirmed: acc.exists, synchronousFinalization: true,
+		confirmedIdentity: &revokeIdentitySnapshot{
+			registered: acc.registryFound, record: acc.registryRecord, passwd: acc.passwd, absent: !acc.exists,
+		},
+	})
 }
 
 type revokePhaseResult struct {
@@ -291,7 +297,7 @@ func (tx *revokeTransaction) loadAccount() revokePhaseResult {
 		a.errorf("%s", a.P.M(
 			"输入确认后账号或登记身份发生变化；未清理授权、禁用或删除任何账号，请重新运行并确认当前世代。",
 			"the account or registry identity changed after confirmation; no grant was cleaned and no account was disabled or deleted; rerun and confirm the current generation."))
-		a.audit("account.delete", username, "fail", "account identity changed after interactive confirmation", nil)
+		a.audit("account.delete", username, "fail", "account identity changed after confirmation", nil)
 		return finishRevoke(1)
 	}
 	if !exists {
@@ -466,29 +472,26 @@ func (tx *revokeTransaction) stripGrantsAndCheckProtection() revokePhaseResult {
 	if pendingRecovery {
 		protected = false
 	}
-	manualOnlyRecovery := registered && rec.DeletionStarted &&
-		(!rec.IdentityBound || !deletionRecordMatchesPasswd(rec, pw))
-	if registered && rec.DeletionStarted && rec.IdentityBound && !deletionRecordMatchesPasswd(rec, pw) {
-		protected = true
-	}
-	if registered && rec.DeletionStarted && rec.IdentityBound && deletionRecordMatchesPasswd(rec, pw) {
-		protected = false
-	}
-	if registered && rec.DeletionStarted && !rec.IdentityBound && allowLegacy {
-		protected = sequentialGIDMismatch || !uidOnlyDeletionCandidateMatches(rec, pw)
+	manualOnlyRecovery := false
+	if registered && rec.DeletionStarted {
+		state := classifyRegisteredAccount(rec, pw, true, nil)
+		manualOnlyRecovery = state == registeredRecoveryManual
+		switch {
+		case rec.IdentityBound:
+			protected = state != registeredRecoveryBound && state != registeredQuarantine
+		case allowLegacy:
+			protected = !uidOnlyDeletionCandidateMatches(rec, pw)
+		}
 	}
 	if protected {
 		a.errorf("%s", a.P.M("拒绝删除受保护或系统用户："+username,
 			"refusing to delete a protected or system user: "+username))
-		if !rec.IdentityBound && user.IsLegacyManagedEntry(pw) {
+		if manualOnlyRecovery {
+			a.errorf("%s", a.deletionRecoveryAdvice(rec, pw))
+		} else if !rec.IdentityBound && user.IsLegacyManagedEntry(pw) {
 			a.errorf("%s", a.P.M(
 				"该账号使用旧版固定身份标记，无法证明它仍是原账号。请人工核查后在交互终端直接运行 linux-temp-admin revoke --user "+username+" --force，并输入完整用户名确认；为避免旧版自动任务获得删除授权，非交互调用始终拒绝删除此类账号。",
 				"this account uses a legacy fixed identity marker and cannot be proved to be the original account. After manual inspection, invoke linux-temp-admin revoke --user "+username+" --force directly in an interactive terminal and type the full username; non-interactive deletion is always refused so a historical automatic task cannot gain this authority."))
-		}
-		if rec.DeletionStarted && !rec.IdentityBound {
-			a.errorf("%s", a.P.M(
-				"该账号只有 UID 删除恢复见证，不能证明当前同名账号就是原删除目标。自动任务、--yes 和卸载批量删除始终拒绝；请人工核查后在交互终端直接运行 linux-temp-admin revoke --user "+username+" --force，并输入完整用户名。",
-				"this account has only a UID-bound deletion-recovery witness, which cannot prove that the current same-name account is the original deletion target. Automatic jobs, --yes, and uninstall bulk deletion always refuse it; after manual inspection, invoke linux-temp-admin revoke --user "+username+" --force directly in an interactive terminal and type the full username."))
 		}
 		// Name the tamper if that is why: an account that rewrote its own UID (most
 		// dangerously to 0) is now protected by the very check meant to shield real
@@ -605,6 +608,10 @@ func (tx *revokeTransaction) revalidateAndPrepareDeletion() revokePhaseResult {
 		artifactErr = fmt.Errorf("determine managed home: %w", homeErr)
 	case pw.Home != expectedHome:
 		artifactErr = fmt.Errorf("account home %q differs from managed path %q", pw.Home, expectedHome)
+	case registered && rec.IdentityBound && !rec.Pending && !deletionRecordMatchesPasswd(rec, pw):
+		// A finalizer must be able to resume this exact identity. Pending
+		// recovery has its own checks for a missing UID or interrupted promotion.
+		artifactErr = fmt.Errorf("account identity is incomplete for deletion (GID=%d, empty shell=%t)", pw.GID, pw.Shell == "")
 	}
 
 	preDeleteErr := errors.Join(grantErr, artifactErr)
@@ -1039,29 +1046,24 @@ func (a *App) persistAndDeleteAccount(
 func uidOnlyDeletionCandidateMatches(rec registry.Record, pw user.Passwd) bool {
 	if rec.User != pw.Name || user.IsReservedName(pw.Name) || pw.UID < 1000 || !validate.AccountID(pw.UID) ||
 		!validate.AccountID(pw.GID) || (rec.UID != 0 && rec.UID != pw.UID) ||
+		(rec.SequentialID && pw.GID != rec.UID) ||
 		!validate.ManagedHome(pw.Name, pw.Home) || pw.Shell == "" {
 		return false
 	}
 	return user.HasLifecycleMarker(pw)
 }
 
-// deletionRecordMatchesPasswd is the exact identity predicate used before a
-// deletion phase is persisted or resumed. Pending and completed markers are
-// deliberately distinct; neither a bare managed-looking GECOS nor UID equality
-// on its own is sufficient.
-func deletionRecordMatchesPasswd(rec registry.Record, pw user.Passwd) bool {
-	if rec.User != pw.Name || user.IsReservedName(rec.User) || !rec.IdentityBound || !validate.AccountID(rec.UID) ||
-		rec.UID != pw.UID || !validate.AccountID(pw.GID) || !validate.Generation(rec.Generation) ||
-		!validate.ManagedHome(rec.User, pw.Home) || pw.Shell == "" {
-		return false
+// Give the same recovery instructions at all three entry points. A manual
+// confirmation can authorize a matching UID-only recovery, never a mismatch.
+func (a *App) deletionRecoveryAdvice(rec registry.Record, pw user.Passwd) string {
+	if !rec.IdentityBound && uidOnlyDeletionCandidateMatches(rec, pw) {
+		return a.P.M(
+			"该账号只有 UID 删除恢复见证。请先人工核查，再在交互终端运行 linux-temp-admin revoke --user "+rec.User+" --force，并输入完整用户名。",
+			"This account has only a UID-bound deletion-recovery witness. After manual inspection, run linux-temp-admin revoke --user "+rec.User+" --force in an interactive terminal and type the full username.")
 	}
-	if rec.SequentialID && pw.GID != rec.UID {
-		return false
-	}
-	if rec.Pending {
-		return user.MatchesPendingGeneration(pw, rec.Generation)
-	}
-	return user.MatchesManagedGeneration(pw, rec.Generation)
+	return a.P.M(
+		"当前账号与删除恢复记录不匹配，强制撤销也不能删除该账号。请保留登记，核对账号身份和可信备份。",
+		"The live account does not match the deletion-recovery record. Forced revocation cannot delete it. Preserve the registry and check the account identity against trusted backups.")
 }
 
 func pendingCreationRecordMatchesPasswd(rec registry.Record, pw user.Passwd) bool {

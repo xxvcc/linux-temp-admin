@@ -104,6 +104,11 @@ func run(name string, args []string, opts Options, combined bool) ([]byte, error
 		return stdout.bytes(), fmt.Errorf("%w (%d bytes)", ErrOutputLimit, maxOutput)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
+		// A shared inventory deadline can expire before this helper's
+		// timeout. In that case the full per-command duration is misleading.
+		if parentErr := parent.Err(); parentErr == context.DeadlineExceeded {
+			return stdout.bytes(), parentErr
+		}
 		return stdout.bytes(), fmt.Errorf("command timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 	if err != nil && !combined {

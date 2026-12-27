@@ -547,17 +547,32 @@ func TestGrantFailsClosedWithoutRequiredProbes(t *testing.T) {
 }
 
 func TestGrantRollsBackWhenEffectiveProbeReturnsNil(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Grant requires a root-owned drop-in directory and files")
+	}
 	dir := t.TempDir()
+	if err := os.Chown(dir, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	probes := 0
 	m := &Manager{
 		Dir:      dir,
 		Validate: func() error { return nil },
-		Effective: func(string) (*sysinfo.SSHDConfig, error) {
-			return nil, nil
+		Reload: func() error {
+			t.Fatal("Grant attempted to reload without an effective configuration")
+			return nil
 		},
-		Reload: func() error { return nil },
 	}
-	if _, err := m.Grant(acct, []string{acct}, report("pubkeyauthentication no\n")); err == nil {
-		t.Fatal("Grant accepted a nil effective configuration")
+	m.Effective = func(string) (*sysinfo.SSHDConfig, error) {
+		probes++
+		if _, err := os.Stat(m.FilePath(acct)); err != nil {
+			t.Fatalf("missing drop-in during effective probe: %v", err)
+		}
+		return nil, nil
+	}
+	_, err := m.Grant(acct, []string{acct}, report("pubkeyauthentication no\n"))
+	if probes != 1 || err == nil || !strings.Contains(err.Error(), "probe returned no configuration") {
+		t.Fatalf("Grant probes=%d err=%v, want one probe and a nil configuration error", probes, err)
 	}
 	if _, err := os.Lstat(m.FilePath(acct)); !os.IsNotExist(err) {
 		t.Fatalf("Grant left a drop-in after the nil effective result: %v", err)

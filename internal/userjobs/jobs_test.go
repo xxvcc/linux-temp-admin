@@ -743,15 +743,12 @@ func TestClearTreatsBatchOnlyAsAnUnsafePartialAtInstallation(t *testing.T) {
 func TestCronSpoolSubdirectoryDoesNotHidePersonalArtifacts(t *testing.T) {
 	isolateJobHelpers(t)
 	parent := cronSpoolDirectories[0]
-	for _, name := range []string{"crontabs", "tabs", "atjobs"} {
+	cronSpoolDirectories = append(cronSpoolDirectories, filepath.Join(parent, "crontabs"), filepath.Join(parent, "tabs"))
+	atSpoolDirectories = append(atSpoolDirectories, filepath.Join(parent, "atjobs"))
+	for _, name := range []string{"crontabs", "tabs", "atjobs", "atspool"} {
 		child := filepath.Join(parent, name)
 		if err := os.Mkdir(child, 0o700); err != nil {
 			t.Fatal(err)
-		}
-		if name == "atjobs" {
-			atSpoolDirectories = append(atSpoolDirectories, child)
-		} else {
-			cronSpoolDirectories = append(cronSpoolDirectories, child)
 		}
 		if artifacts, err := namedSpoolArtifacts(cronSpoolDirectories, name); err != nil || len(artifacts) != 0 {
 			t.Fatalf("structural %s: artifacts=%v err=%v", name, artifacts, err)
@@ -763,5 +760,37 @@ func TestCronSpoolSubdirectoryDoesNotHidePersonalArtifacts(t *testing.T) {
 		if artifacts, err := namedSpoolArtifacts(cronSpoolDirectories, name); err != nil || !reflect.DeepEqual(artifacts, []string{entry}) {
 			t.Fatalf("actual personal artifact %s: artifacts=%v err=%v", name, artifacts, err)
 		}
+	}
+}
+
+func TestClearDistinguishesDebianAtOutputFromPersonalCrontab(t *testing.T) {
+	isolateJobHelpers(t)
+	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	parent := cronSpoolDirectories[0]
+	atSpoolDirectories = []string{filepath.Join(parent, "atjobs")}
+	path := filepath.Join(parent, "atspool")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Clear("atspool", 1001); err != nil {
+		t.Fatalf("Debian at output directory blocked cleanup: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Clear("atspool", 1001); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("regular crontab at %s was missed: %v", path, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), path); err != nil {
+		t.Fatal(err)
+	}
+	if err := Clear("atspool", 1001); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("symlink at %s was missed: %v", path, err)
 	}
 }

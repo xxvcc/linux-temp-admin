@@ -54,7 +54,12 @@ func (s *Scheduler) ValidSchedule(user string, uid int, generation, recordedUnit
 			if job.ID != id {
 				continue
 			}
-			if found || job.OwnerUID != 0 || !atBodyHasExactCommand(job.Body, s.RevokeCommand(user, uid, generation)) {
+			if found || job.OwnerUID != 0 {
+				return false, nil
+			}
+			// A shared or malformed job is a known invalid artifact. Inventory
+			// succeeded, so reserve the error result for actual probe failures.
+			if match, err := atBodyHasExactCommand(job.Body, s.RevokeCommand(user, uid, generation)); err != nil || !match {
 				return false, nil
 			}
 			found = true

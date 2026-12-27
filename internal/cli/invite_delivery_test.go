@@ -118,13 +118,13 @@ func TestDoctorWarnsAboutInterruptedInviteDelivery(t *testing.T) {
 	if err := a.Registry.BeginDelivery(r); err != nil {
 		t.Fatal(err)
 	}
-	if a.doctorRegisteredAccountIdentity(r).status() == 0 || !strings.Contains(diag.String(), "delivery is uncertain") {
+	if a.doctorRegisteredAccountIdentity(a.observeAccount(r)).status() == 0 || !strings.Contains(diag.String(), "delivery is uncertain") {
 		t.Fatalf("doctor missed interrupted delivery: %v", diag)
 	}
 	if err := a.Registry.FinishDelivery(r); err != nil {
 		t.Fatal(err)
 	}
-	if a.doctorRegisteredAccountIdentity(r).status() != 0 {
+	if a.doctorRegisteredAccountIdentity(a.observeAccount(r)).status() != 0 {
 		t.Fatalf("unexpected warning after delivery: %v", diag)
 	}
 }

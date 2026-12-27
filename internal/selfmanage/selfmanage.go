@@ -32,6 +32,8 @@ type Manager struct {
 	RemoveFile func(string) error
 	// Lstat is a target-inspection fault-injection hook. Production uses os.Lstat.
 	Lstat func(string) (os.FileInfo, error)
+	// syncDirectory injects a sync failure when retrying a visible install.
+	syncDirectory func(*os.File) error
 	// RequireHostMachine gates a candidate on being an ELF built for this host's
 	// architecture. Production leaves it nil and uses requireHostMachine; it is a
 	// field only so tests can present non-ELF fixture bytes.
@@ -98,9 +100,6 @@ func New(installPath string, maxBytes int64) *Manager {
 			// it must stay https, and from here on a private address is refused: the
 			// operator only vouched for the initial URL, not for wherever it bounces.
 			m.allowPrivateDial.Store(false)
-			if policy, ok := req.Context().Value(downloadPolicyContextKey{}).(downloadPolicy); ok && !policy.allowRedirects {
-				return safeDiagnostic("official mirror endpoints must not redirect")
-			}
 			if len(via) >= 10 {
 				return safeDiagnostic("too many redirects")
 			}

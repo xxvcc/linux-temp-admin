@@ -37,7 +37,7 @@ func TestDoctorChecksRecordedRevokeDeadline(t *testing.T) {
 			a.Scheduler = &schedule.Scheduler{InstallPath: "/usr/local/sbin/linux-temp-admin", Now: func() time.Time { return now }}
 			a.Scheduler.Sys = doctorDeadlineSystem{jobs: []schedule.AtJob{{ID: "57", OwnerUID: 0, ScheduledAt: tc.queued, Body: a.Scheduler.RevokeCommand(name, 1001, generation) + "\n"}}}
 			rec := registry.Record{User: name, Expires: tc.expires, AutoRevoke: true, AutoUnit: "at:57", UID: 1001, Generation: generation, IdentityBound: true}
-			result := a.doctorScheduleValidity(doctorRegistryState{readable: true, records: []registry.Record{rec}})
+			result := a.doctorScheduleValidity([]accountObservation{a.observeAccount(rec)}, a.Scheduler.Inspect())
 			if result.status() != tc.want {
 				t.Fatalf("status=%d want=%d diagnostics=%s", result.status(), tc.want, errb.String())
 			}

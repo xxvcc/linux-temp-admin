@@ -262,27 +262,13 @@ func (realSystem) ScheduleAt(command string, deadline time.Time) (string, error)
 // username selector. Inventory/removal uncertainty is joined with the original
 // error so the caller cannot mistake an unconfirmed rollback for a clean failure.
 func (r realSystem) cleanupAmbiguousAtSubmission(command string, cause error) error {
-	errs := []error{cause}
-	jobs, err := r.AtJobs()
+	err := r.removeMatchingAtJobs(func(body string) (bool, error) {
+		return atBodyHasExactCommand(body, command)
+	})
 	if err != nil {
-		return errors.Join(cause, fmt.Errorf("inventory at jobs after ambiguous submission: %w", err))
+		return errors.Join(cause, fmt.Errorf("roll back ambiguously submitted at jobs: %w", err))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), atInventoryTimeout)
-	defer cancel()
-	for _, job := range jobs {
-		if job.OwnerUID != 0 || !atBodyHasExactCommand(job.Body, command) {
-			continue
-		}
-		err := r.removeAtJobIf(ctx, job.ID, func(body string) (bool, error) {
-			return rootAtBodyMatches(body, func(body string) (bool, error) {
-				return atBodyHasExactCommand(body, command), nil
-			})
-		})
-		if err != nil {
-			errs = append(errs, fmt.Errorf("roll back ambiguously submitted at job %s: %w", job.ID, err))
-		}
-	}
-	return errors.Join(errs...)
+	return cause
 }
 
 // parseAtJobID accepts exactly one C-locale submission record ("job 7 at ...").
@@ -386,7 +372,7 @@ func atdBootEnabledWithSystemd(systemd bool, initDir string) (bool, error) {
 			}
 			return sysVAtdEnabled(string(out)), nil
 		case has("update-rc.d"):
-			return sysVAtdLinksEnabled(initDir), nil
+			return sysVAtdLinksEnabled(initDir)
 		}
 	}
 	return false, fmt.Errorf("no native init backend can verify persistent atd enablement")
@@ -436,13 +422,14 @@ func sysVAtdEnabled(out string) bool {
 	return true
 }
 
-func sysVAtdLinksEnabled(initDir string) bool {
+func sysVAtdLinksEnabled(initDir string) (bool, error) {
 	// Debian's atd init script declares multi-user levels 2,3,4,5. Check the
 	// enabled links update-rc.d persisted, including their executable target.
 	for level := 2; level <= 5; level++ {
-		entries, err := os.ReadDir(filepath.Join(initDir, "rc"+strconv.Itoa(level)+".d"))
+		dir := filepath.Join(initDir, "rc"+strconv.Itoa(level)+".d")
+		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return false
+			return false, fmt.Errorf("inspect SysV atd runlevel: %w", err)
 		}
 		found := false
 		for _, entry := range entries {
@@ -451,21 +438,27 @@ func sysVAtdLinksEnabled(initDir string) bool {
 				name[2] < '0' || name[2] > '9' || name[3:] != "atd" {
 				continue
 			}
-			path := filepath.Join(initDir, "rc"+strconv.Itoa(level)+".d", name)
+			path := filepath.Join(dir, name)
 			target, err := filepath.EvalSymlinks(path)
-			if err != nil || target != filepath.Join(initDir, "init.d", "atd") {
+			if err != nil {
+				return false, fmt.Errorf("resolve SysV atd link %s: %w", path, err)
+			}
+			if target != filepath.Join(initDir, "init.d", "atd") {
 				continue
 			}
 			info, err := os.Stat(target)
-			if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			if err != nil {
+				return false, fmt.Errorf("inspect SysV atd target: %w", err)
+			}
+			if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
 				found = true
 			}
 		}
 		if !found {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 func atJobQueuedContext(ctx context.Context, id string) (bool, error) {
@@ -507,6 +500,14 @@ func (r realSystem) RemoveAtJobsFor(command string) error {
 	if !r.HasAt() {
 		return nil
 	}
+	return r.removeMatchingAtJobs(func(body string) (bool, error) {
+		return atBodyHasKnownRevoke(body, selector.installPath, selector.user)
+	})
+}
+
+// Apply the same ownership check at inventory, immediately before atrm and
+// during verification, whether cancelling by name or rolling back a submission.
+func (r realSystem) removeMatchingAtJobs(match func(string) (bool, error)) error {
 	jobs, err := r.AtJobs()
 	if err != nil {
 		return err
@@ -518,16 +519,14 @@ func (r realSystem) RemoveAtJobsFor(command string) error {
 		if job.OwnerUID != 0 {
 			continue
 		}
-		match, inspectErr := atBodyHasKnownRevoke(job.Body, selector.installPath, selector.user)
+		matched, inspectErr := match(job.Body)
 		if inspectErr != nil {
 			errs = append(errs, fmt.Errorf("inspect at job %s: %w", job.ID, inspectErr))
 			continue
 		}
-		if match {
+		if matched {
 			if err := r.removeAtJobIf(ctx, job.ID, func(body string) (bool, error) {
-				return rootAtBodyMatches(body, func(body string) (bool, error) {
-					return atBodyHasKnownRevoke(body, selector.installPath, selector.user)
-				})
+				return rootAtBodyMatches(body, match)
 			}); err != nil {
 				errs = append(errs, err)
 			}
@@ -796,17 +795,31 @@ func parseAtRevokeCommand(line, expectedInstallPath string) (atRevokeCommand, bo
 	return parsed, true
 }
 
+// atrm removes an entire job. A matching line cannot authorize removing a
+// second revoke, even for another generation of the same name. Count revoke
+// lines independently of the shell prologue generated by each at implementation.
 func atBodyHasKnownRevoke(body, installPath, user string) (bool, error) {
 	matched := false
-	for _, line := range strings.Split(body, "\n") {
-		command, ok := parseAtRevokeCommand(line, installPath)
-		if ok && command.user == user {
-			matched = true
+	revokes := 0
+	for line := range strings.SplitSeq(body, "\n") {
+		command, ok := parseAtRevokeCommand(line, "")
+		if ok && (command.installPath == installPath || filepath.IsAbs(command.installPath)) {
+			revokes++
+			if command.installPath == installPath && command.user == user {
+				matched = true
+			}
 			continue
 		}
-		if !ok && atLineTargetsRevoke(line, installPath, user) {
+		if !atLineTargetsRevoke(line, installPath, "") {
+			continue
+		}
+		revokes++
+		if atLineTargetsRevoke(line, installPath, user) {
 			return false, fmt.Errorf("owned revoke command for %s has an unsupported or corrupt shape", user)
 		}
+	}
+	if matched && revokes > 1 {
+		return false, fmt.Errorf("multiple revoke commands share the job for %s", user)
 	}
 	return matched, nil
 }
@@ -839,13 +852,19 @@ func atLineTargetsRevoke(line, installPath, user string) bool {
 	return false
 }
 
-func atBodyHasExactCommand(body, command string) bool {
-	for _, line := range strings.Split(body, "\n") {
+// Require the exact generation before checking the rest of the job. A
+// conflict in an unrelated job must not prevent rolling back this submission.
+func atBodyHasExactCommand(body, command string) (bool, error) {
+	for line := range strings.SplitSeq(body, "\n") {
 		if strings.TrimSpace(line) == command {
-			return true
+			selector, ok := parseAtRevokeCommand(command, "")
+			if !ok || selector.kind != atRevokeCurrent {
+				return false, fmt.Errorf("invalid generation-bound at revoke command")
+			}
+			return atBodyHasKnownRevoke(body, selector.installPath, selector.user)
 		}
 	}
-	return false
+	return false, nil
 }
 
 // atBodyRunsFromAPinnedDirectory reports whether the queued script's own `cd`

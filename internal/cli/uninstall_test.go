@@ -1,16 +1,19 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/xxvcc/linux-temp-admin/internal/audit"
 	"github.com/xxvcc/linux-temp-admin/internal/config"
 	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
 	"github.com/xxvcc/linux-temp-admin/internal/lifecycle"
 	"github.com/xxvcc/linux-temp-admin/internal/registry"
 	"github.com/xxvcc/linux-temp-admin/internal/selfmanage"
+	"github.com/xxvcc/linux-temp-admin/internal/sudoers"
 	"github.com/xxvcc/linux-temp-admin/internal/user"
 )
 
@@ -164,6 +167,17 @@ func TestAuthorizeUninstallRejectsLaterUnverifiedAccountBeforeTeardown(t *testin
 	if got := errb.String(); !strings.Contains(got, blockedName) ||
 		!strings.Contains(got, "before deleting any account") {
 		t.Fatalf("whole-plan refusal did not identify the later blocker: %q", got)
+	}
+
+	// A matching marker and UID with an empty shell cannot pass the
+	// deletion transition. Reject the plan before removing the first user.
+	last := &plan.accounts[1]
+	last.witnesses = []witness{witnessRegistry}
+	last.registryFound = true
+	last.registryRecord = registry.Record{User: blockedName, UID: blockedPasswd.UID, Generation: generation, IdentityBound: true, Port: 22}
+	last.passwd.Shell = ""
+	if a.authorizeUninstall(plan, uninstallOptions{yes: true, removeUsers: true}) {
+		t.Fatal("mixed uninstall was authorized with an incomplete deletion identity")
 	}
 }
 
@@ -482,6 +496,260 @@ func uninstallHost(t *testing.T) (*App, *strings.Builder, *strings.Builder) {
 	}
 	a.Selfmanage = selfmanage.New(a.InstallPath, 0)
 	return a, &outb, &errb
+}
+
+func uninstallRecoveryHost(t *testing.T) *App {
+	t.Helper()
+	a, _, _ := uninstallHost(t)
+	a.Lifecycle = lifecycle.New(filepath.Join(t.TempDir(), "lifecycle.lock"))
+	a.Audit = &audit.Logger{Dir: a.AuditLogDir, File: filepath.Join(a.AuditLogDir, "audit.log")}
+	a.LookupUser = func(string) (user.Passwd, bool, error) { return user.Passwd{}, false, nil }
+	return a
+}
+
+func uninstallAuditEvents(t *testing.T, a *App) []audit.Event {
+	t.Helper()
+	data, err := os.ReadFile(a.Audit.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []audit.Event
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var event audit.Event
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, event)
+	}
+	return events
+}
+
+// Even a previously confirmed inventory cannot authorize a revoke if the
+// account can no longer be identified immediately before execution.
+func TestUninstallRechecksEachIdentityBeforeRevoke(t *testing.T) {
+	const name = "lta-recheck"
+	row := registry.Record{User: name, Port: 22, UID: 1500, Generation: strings.Repeat("a", 32), IdentityBound: true}
+	for _, tc := range []struct {
+		name    string
+		witness witness
+		err     error
+		want    string
+	}{
+		{"marker only", witnessMarker, nil, "without a current generation-bound identity record"},
+		{"lookup failed", witnessRegistry, os.ErrPermission, "cannot re-verify the live account identity"},
+		{"generation changed", witnessRegistry, nil, "without a current generation-bound identity record"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, diag := uninstallHost(t)
+			if err := a.Registry.Init(); err != nil {
+				t.Fatal(err)
+			}
+			reserveTestIdentity(t, a, row.UID)
+			if err := a.Registry.Record(row); err != nil {
+				t.Fatal(err)
+			}
+			pw := user.Passwd{Name: name, UID: row.UID, GID: row.UID, Home: "/home/" + name, Shell: "/bin/sh",
+				GECOS: ",,,," + config.ManagedGenerationGECOSWitnessPrefix + row.Generation}
+			a.LookupUser = func(string) (user.Passwd, bool, error) { return pw, true, nil }
+			plan := a.teardownPlan(false, false)
+			if plan.inventoryErr != nil || len(plan.accounts) != 1 || !liveTeardownAccountAuthorized(plan.accounts[0]) {
+				t.Fatalf("expected one authorized account before recheck: %+v", plan)
+			}
+			plan.accounts[0].witnesses = []witness{tc.witness}
+			if tc.witness == witnessRegistry && tc.err == nil {
+				pw.GECOS = ",,,," + config.ManagedGenerationGECOSWitnessPrefix + strings.Repeat("b", 32)
+			}
+			a.LookupUser = func(string) (user.Passwd, bool, error) { return pw, true, tc.err }
+			result := a.teardown(plan, uninstallOptions{yes: true, removeUsers: true})
+			if result.status != 1 || result.applied || !strings.Contains(diag.String(), tc.want) {
+				t.Fatalf("result=%+v diagnostics=%s", result, diag)
+			}
+			if got, found, err := a.Registry.Lookup(name); err != nil || !found || got != row {
+				t.Fatalf("registry changed: row=%+v found=%v err=%v", got, found, err)
+			}
+			if _, err := os.Stat(a.InstallPath); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestUninstallKeepsConfirmedIdentityThroughEachRevoke(t *testing.T) {
+	const name = "lta-checked"
+	row := registry.Record{User: name, UID: 1501, Port: 22, Generation: strings.Repeat("a", 32), IdentityBound: true}
+	trailing := ",,,," + config.ManagedGenerationGECOSWitnessPrefix + row.Generation
+	for _, tc := range []struct {
+		name, marker  string
+		absent, allow bool
+	}{
+		{"first-field shell changed", config.ManagedGenerationGECOSPrefix + row.Generation, false, false},
+		{"trailing-witness shell changed", trailing, false, true},
+		{"account appeared", trailing, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, diag := uninstallHost(t)
+			setTestRegistryRecord(t, a, row)
+			installLegacyScheduledCancellation(t, a, revokeTestScheduleSystem{})
+			pw := user.Passwd{Name: name, UID: row.UID, GID: row.UID, Home: "/home/" + name, Shell: "/bin/sh", GECOS: tc.marker}
+			a.LookupUser = func(string) (user.Passwd, bool, error) {
+				if tc.absent {
+					return user.Passwd{}, false, nil
+				}
+				return pw, true, nil
+			}
+			plan := a.teardownPlan(false, false)
+			opts := uninstallOptions{yes: true, removeUsers: true}
+			if len(plan.accounts) != 1 || !a.authorizeUninstall(plan, opts) {
+				t.Fatalf("unexpected plan: %+v, %s", plan, diag)
+			}
+
+			// The lifecycle lock cannot prevent passwd edits while earlier
+			// accounts in a batch are being drained.
+			pw.Shell = "/bin/bash"
+			fake, events, present := newOrderedTeardownApp(t, pw, 0, nil)
+			a.Users, a.LookupUser, a.HostOperations = fake.Users, fake.LookupUser, fake.HostOperations
+			failed, _ := a.revokePlannedAccounts(plan, opts)
+			if tc.allow {
+				if len(failed) != 0 || *present {
+					t.Fatalf("ordinary shell update blocked: %v, %s", *events, diag)
+				}
+			} else if len(failed) != 1 || !*present || len(*events) != 0 {
+				t.Fatalf("changed identity reached revoke: failed=%v events=%v", failed, *events)
+			}
+		})
+	}
+}
+
+func TestUninstallStopsBeforeMarkerOnInventoryOrRevokeFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, detail string
+		scans        int
+	}{
+		{"changed plan", "inventory changed after confirmation", 2},
+		{"unreadable residual inventory", "re-inventory error", 3},
+		{"partial revoke", "failed revokes: lta-a", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := uninstallRecoveryHost(t)
+			installLegacyScheduledCancellation(t, a, revokeTestScheduleSystem{})
+			// Stale v1 rows name absent accounts. A failed revoke must still
+			// block removal even if no privilege-carrying artifact survives.
+			v1 := filepath.Join(a.StateDir, filepath.Base(config.V1RegistryFile))
+			if err := os.WriteFile(v1, []byte("lta-b\told\nlta-a\told\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			scans := 0
+			a.ListMarkerAccounts = func() ([]string, error) {
+				scans++
+				if scans == 2 && tc.name == "changed plan" {
+					return []string{"lta-late"}, nil
+				}
+				if scans == 3 && tc.name == "unreadable residual inventory" {
+					return nil, os.ErrPermission
+				}
+				return nil, nil
+			}
+			a.Sudoers = &sudoers.Manager{Dir: t.TempDir(), RemoveFile: func(path string) error {
+				if tc.name == "partial revoke" && path == a.Sudoers.FilePath("lta-a") {
+					return os.ErrPermission
+				}
+				return nil
+			}}
+			args := []string{"--yes", "--remove-users"}
+			if result := a.uninstallResult(args); result != statusResult(1) || scans != tc.scans {
+				t.Fatalf("uninstall=%+v scans=%d, want unapplied failure after %d scans", result, scans, tc.scans)
+			}
+			if marked, err := a.Lifecycle.IsUninstalled(); marked || err != nil {
+				t.Fatalf("marked=%t err=%v before confirmed cleanup", marked, err)
+			}
+			for _, path := range []string{v1, a.InstallPath} {
+				if _, err := os.Stat(path); err != nil {
+					t.Fatalf("missing retry state: %v", err)
+				}
+			}
+			events := uninstallAuditEvents(t, a)
+			last := events[len(events)-1]
+			if last.Action != "uninstall" || last.Result != "fail" || !strings.Contains(last.Detail, tc.detail) {
+				t.Fatalf("uninstall failure audit: %+v", events)
+			}
+			if tc.scans == 2 && len(events) != 1 {
+				t.Fatalf("revokes started despite inventory change: %+v", events)
+			}
+			if tc.name == "partial revoke" && (len(events) != 3 ||
+				events[0].Target != "lta-a" || events[0].Result != "partial" ||
+				events[1].Target != "lta-b" || events[1].Result != "ok") {
+				t.Fatalf("did not finish the remaining revoke in order: %+v", events)
+			}
+			a.Sudoers.RemoveFile = nil
+			if result := a.uninstallResult(args); result != (commandResult{applied: true}) {
+				t.Fatalf("uninstall retry=%+v", result)
+			}
+		})
+	}
+}
+
+func TestUninstallRetryAfterVisibleCommandRemoval(t *testing.T) {
+	for _, failure := range []string{"command directory sync", "audit purge"} {
+		t.Run(failure, func(t *testing.T) {
+			a := uninstallRecoveryHost(t)
+			var steps []string
+			a.RemoveAll = func(path string) error {
+				switch path {
+				case a.StateDir:
+					if marked, err := a.Lifecycle.IsUninstalled(); err != nil || !marked {
+						t.Fatalf("state removal before marker: marked=%t err=%v", marked, err)
+					}
+					steps = append(steps, "state")
+					return os.RemoveAll(path)
+				case a.AuditLogDir:
+					steps = append(steps, "audit")
+					return os.ErrPermission
+				default:
+					t.Fatalf("unexpected removal path %q", path)
+					return nil
+				}
+			}
+			a.Selfmanage.RemoveFile = func(path string) error {
+				steps = append(steps, "command")
+				if err := fsutil.RemoveFile(path); err != nil {
+					return err
+				}
+				if failure == "command directory sync" {
+					return &fsutil.DurabilityError{Operation: "unlink", Err: os.ErrInvalid}
+				}
+				return nil
+			}
+			args := []string{"--yes", "--purge-audit"}
+			if result := a.uninstallResult(args); result != (commandResult{status: 1, applied: true}) {
+				t.Fatalf("uninstall=%+v, want failure after visible command removal", result)
+			}
+			for _, path := range []string{a.StateDir, a.InstallPath} {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("%s should be gone: %v", path, err)
+				}
+			}
+			events := uninstallAuditEvents(t, a)
+			if failure == "command directory sync" {
+				requireTeardownEvents(t, steps, "state", "command")
+				if len(events) != 1 || events[0].Result != "fail" || events[0].Fields["removed"] != "true" {
+					t.Fatalf("command removal audit: %+v", events)
+				}
+			} else {
+				requireTeardownEvents(t, steps, "state", "command", "audit")
+				if len(events) != 2 || events[0].Result != "pending" || events[0].Fields["purged"] != "requested" ||
+					events[1].Result != "fail" || !strings.Contains(events[1].Detail, "audit purge failed") {
+					t.Fatalf("purge audit: %+v", events)
+				}
+			}
+			a.RemoveAll, a.Selfmanage.RemoveFile = nil, nil
+			if result := a.uninstallResult(args); result != (commandResult{applied: true}) {
+				t.Fatalf("uninstall retry=%+v", result)
+			}
+			if _, err := os.Lstat(a.AuditLogDir); !os.IsNotExist(err) || a.Audit != nil {
+				t.Fatalf("audit survived successful purge: logger=%v err=%v", a.Audit, err)
+			}
+		})
+	}
 }
 
 // The install path is probed during the inventory precisely so a path that cannot

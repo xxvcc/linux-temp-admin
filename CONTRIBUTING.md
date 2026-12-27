@@ -39,6 +39,14 @@ host. Ordinary `go test` runs must not mutate host account databases or fixed
 system paths. Root installer tests that create temporary destinations below
 `/usr/local/lib` are therefore available only with the `integration` build tag.
 
+To benchmark the account checks in `doctor`, run the following in a disposable
+root environment. The benchmark uses temporary registry and grant files and
+simulates account lookups and the job queue. It excludes host and SSH probes.
+
+```bash
+go test -run '^$' -bench '^BenchmarkDoctorAccounts$' -benchmem -benchtime=500ms -count=5 ./internal/cli
+```
+
 **Release/install scripts**, if you touch `scripts/`:
 
 ```bash

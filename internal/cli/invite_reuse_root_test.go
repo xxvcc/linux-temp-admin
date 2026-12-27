@@ -663,7 +663,7 @@ func TestInviteOutputFailureRetainsAccountWhenProcessCleanupIsUncertain(t *testi
 	partial := &partialFailingWriter{}
 	a.Out = partial
 	a.TerminateProcesses = func(int) error {
-		if partial.wrote == 0 {
+		if partial.keyBytes == 0 {
 			return nil
 		}
 		return errors.New("injected rollback process uncertainty")
@@ -674,15 +674,13 @@ func TestInviteOutputFailureRetainsAccountWhenProcessCleanupIsUncertain(t *testi
 	if rc != 1 {
 		t.Fatalf("invite rc=%d, want output/rollback failure", rc)
 	}
-	if partial.wrote == 0 {
+	if partial.keyBytes == 0 {
 		t.Fatal("fixture did not expose any credential bytes before the output failure")
 	}
 	if !mustExternalUserExists(t, name) {
 		t.Fatal("rollback freed the UID even though process cleanup was uncertain")
 	}
-	if expires := passwdExpiryField(t, name); expires == "" {
-		t.Fatal("retained account was not disabled before rollback stopped")
-	}
+	requireAccountExpiry(t, name, "1970-01-02")
 	if rec, found, err := a.Registry.Lookup(name); err != nil || !found || rec.Pending || rec.UID < 1 {
 		t.Fatalf("completed recovery identity was not retained: found=%v rec=%+v err=%v", found, rec, err)
 	}
@@ -725,9 +723,7 @@ func TestInviteRetainsAccountWhenFailedSudoGrantCannotBeRemoved(t *testing.T) {
 	if !mustExternalUserExists(t, name) {
 		t.Fatal("invite freed the username while the sudo grant removal was unconfirmed")
 	}
-	if expires := passwdExpiryField(t, name); expires == "" {
-		t.Error("retained account was not disabled")
-	}
+	requireAccountExpiry(t, name, "1970-01-02")
 	rec, found, err := a.Registry.Lookup(name)
 	if err != nil || !found || !rec.Sudo {
 		t.Fatalf("sudo recovery witness missing: found=%v record=%+v err=%v", found, rec, err)
@@ -769,9 +765,7 @@ func TestInviteRetainsAccountWhenLaterSudoRollbackCannotRemoveGrant(t *testing.T
 	if !mustExternalUserExists(t, name) {
 		t.Fatalf("invite freed the username after its sudo rollback failed\nstderr:\n%s", a.Err.(*bytes.Buffer).String())
 	}
-	if expires := passwdExpiryField(t, name); expires == "" {
-		t.Error("retained account was not disabled")
-	}
+	requireAccountExpiry(t, name, "1970-01-02")
 	rec, found, err := a.Registry.Lookup(name)
 	if err != nil || !found || !rec.Sudo {
 		t.Fatalf("sudo recovery witness missing: found=%v record=%+v err=%v", found, rec, err)
@@ -911,9 +905,7 @@ func TestRevokeKeepsDisabledAccountWhenProcessesCannotBeCleared(t *testing.T) {
 	if !mustExternalUserExists(t, name) {
 		t.Fatal("revoke freed the UID despite an unresolved process")
 	}
-	if expires := passwdExpiryField(t, name); expires == "" {
-		t.Error("retained account was not disabled with an expiry in the past")
-	}
+	requireAccountExpiry(t, name, "1970-01-02")
 	if present, err := a.Registry.Contains(name); err != nil || !present {
 		t.Errorf("recovery registry row missing: present=%v err=%v", present, err)
 	}
@@ -984,37 +976,40 @@ func TestInvitePermanentWhenNoAutoRevoke(t *testing.T) {
 	if rc != 0 {
 		t.Fatalf("invite rc=%d: %s", rc, a.Err.(*bytes.Buffer).String())
 	}
-	// chage -E -1 represents never-expire as an empty shadow expiry field.
-	if line := passwdExpiryField(t, name); line != "" {
-		t.Errorf("a permanent account must have no chage expiry; shadow expire field = %q", line)
-	}
+	requireAccountExpiry(t, name, "never")
 	if !strings.Contains(out.String(), "never") && !strings.Contains(out.String(), "永久") {
-		t.Errorf("bundle should show a permanent expiry: %q", out.String())
+		t.Error("bundle should show a permanent expiry")
 	}
 	if !strings.Contains(out.String(), "Permanent-account note") {
-		t.Errorf("bundle should carry the permanent-account note: %q", out.String())
+		t.Error("bundle should carry the permanent-account note")
 	}
 }
 
-// passwdExpiryField returns the account-expiry field (field 8) from /etc/shadow
-// for name — empty when no expiry was ever set.
-func passwdExpiryField(t *testing.T, name string) string {
+// An existing temporary expiry is not proof that revoke disabled the account.
+// Check the exact date without reading any password hashes.
+func requireAccountExpiry(t *testing.T, name, want string) {
 	t.Helper()
-	out, err := exec.Command("chage", "-l", name).CombinedOutput()
+	cmd := exec.Command("chage", "-l", name)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("chage -l: %v: %s", err, out)
+		t.Fatalf("chage -l %s: %v", name, err)
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if strings.Contains(strings.ToLower(line), "account expires") {
-			_, v, _ := strings.Cut(line, ":")
-			v = strings.TrimSpace(v)
-			if v == "never" {
-				return ""
-			}
-			return v
+		label, value, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(label) != "Account expires" {
+			continue
 		}
+		got := strings.TrimSpace(value)
+		if date, err := time.Parse("Jan 2, 2006", got); err == nil {
+			got = date.Format(time.DateOnly)
+		}
+		if got != want {
+			t.Fatalf("account expiry for %s = %q, want %q", name, got, want)
+		}
+		return
 	}
-	return ""
+	t.Fatalf("chage -l %s did not report an account expiry", name)
 }
 
 // TestInviteInteractiveDefaultsSudoOn: the interactive flow (a TTY, no --yes)
@@ -1037,7 +1032,7 @@ func TestInviteInteractiveDefaultsSudoOn(t *testing.T) {
 		t.Fatalf("invite rc=%d: %s", rc, a.Err.(*bytes.Buffer).String())
 	}
 	if !strings.Contains(out.String(), "Managed sudo: yes") {
-		t.Errorf("interactive invite should default to sudo on: %q", out.String())
+		t.Error("interactive invite should default to sudo on")
 	}
 	// It must NOT have asked the sudo question.
 	if strings.Contains(a.Err.(*bytes.Buffer).String(), "Grant sudo") {

@@ -123,13 +123,34 @@ func (s *Store) requireIdentitySequenceCovering(recs []Record) (identitySequence
 // legitimately predate the sequence; once a v5 header is visible the sequence
 // is mandatory, valid, and at least as high as every UID still in the registry.
 func (s *Store) CheckIntegrity() error {
-	if err := s.validateLayout(); err != nil {
-		return err
-	}
-	recs, header, err := s.readAllWithHeader()
+	report, err := s.Inspect()
 	if err != nil {
 		return err
 	}
+	return report.IntegrityErr
+}
+
+// Inspection retains readable rows in file order even if the separate
+// identity sequence is damaged. It is for diagnostics only.
+type Inspection struct {
+	Records      []Record
+	IntegrityErr error
+}
+
+// Inspect parses the registry once. A read error makes the inventory unusable.
+// An integrity error still permits reporting issues in individual records.
+func (s *Store) Inspect() (Inspection, error) {
+	if err := s.validateLayout(); err != nil {
+		return Inspection{}, err
+	}
+	recs, header, err := s.readAllWithHeader()
+	if err != nil {
+		return Inspection{}, err
+	}
+	return Inspection{Records: recs, IntegrityErr: s.checkSequence(header, recs)}, nil
+}
+
+func (s *Store) checkSequence(header string, recs []Record) error {
 	path := s.sequencePath()
 	if header != Header {
 		if _, err := os.Lstat(path); os.IsNotExist(err) {
@@ -137,21 +158,14 @@ func (s *Store) CheckIntegrity() error {
 		} else if err != nil {
 			return err
 		}
-		// A sequence sitting beside a legacy-header registry is validated as an
-		// object, but its high-water mark is NOT yet required to cover the rows.
-		// The doc comment above states the rule — the sequence becomes mandatory
-		// once a v5 header is visible — and Init implements it: the legacy
-		// migration branch reseeds the sequence from the highest recorded UID
-		// before it writes the v5 header. Demanding coverage here reported a state
-		// Init fixes silently as an integrity failure, and one that neither
-		// recover-identity-sequence nor RepairMissingIdentitySequence will touch,
-		// because it is not ErrIdentitySequenceMissing and the registry is not v5.
+		// Migration reseeds a legacy sequence before writing the v5 header.
+		// Validate the object now, but require coverage only for v5.
 		if _, err := s.requireIdentitySequence(); err != nil {
 			return fmt.Errorf("identity sequence integrity: %w", err)
 		}
 		return nil
 	}
-	_, err = s.requireIdentitySequenceCovering(recs)
+	_, err := s.requireIdentitySequenceCovering(recs)
 	if err != nil {
 		return fmt.Errorf("identity sequence integrity: %w", err)
 	}
