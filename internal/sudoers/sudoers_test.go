@@ -324,6 +324,33 @@ func TestGrantFailsClosedWithoutValidationOrPolicyVerification(t *testing.T) {
 	}
 }
 
+func TestGrantPreservesVerificationAndRollbackErrors(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Grant requires a root-owned drop-in directory and files")
+	}
+	dir := t.TempDir()
+	if err := os.Chown(dir, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	verifyErr := errors.New("verification failed")
+	rollbackErr := &fsutil.DurabilityError{Operation: "unlink", Err: os.ErrNotExist}
+	m := &Manager{
+		Dir:      dir,
+		Validate: func([]byte) error { return nil },
+		Verify:   func(string) error { return verifyErr },
+		RemoveFile: func(path string) error {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			return rollbackErr
+		},
+	}
+	err := m.Grant("xxvcc-a1")
+	if !errors.Is(err, verifyErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("Grant error = %v, want both the verification and rollback failures", err)
+	}
+}
+
 func TestRemoveUsesInjectedRemoveFile(t *testing.T) {
 	wantErr := errors.New("injected remove failure")
 	var removed string

@@ -23,10 +23,7 @@ func (s atdHealthSystem) AtDaemonReady() (bool, error) {
 
 func TestValidAtScheduleRequiresReadOnlyPersistentBackend(t *testing.T) {
 	for _, backend := range []string{"systemd", "openrc", "chkconfig", "update-rc.d"} {
-		states := []string{"enabled", "disabled", "status-error"}
-		if backend != "update-rc.d" {
-			states = append(states, "query-error")
-		}
+		states := []string{"enabled", "disabled", "status-error", "query-error"}
 		if backend == "systemd" {
 			states = append(states, "enabled-runtime", "static", "indirect", "alias", "unknown")
 		}
@@ -78,6 +75,16 @@ func TestValidAtScheduleRequiresReadOnlyPersistentBackend(t *testing.T) {
 					write("update-rc.d", "exit 91") // presence only; diagnosis must never run it
 					write("service", "[ \"$*\" = 'atd status' ] || exit 91\n"+status)
 					writeAtdInitLinks(t, dir, state != "disabled")
+					if state == "query-error" {
+						// A regular file reliably makes ReadDir fail even as root.
+						rc := filepath.Join(dir, "rc3.d")
+						if err := os.Rename(rc, rc+".saved"); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(rc, nil, 0o644); err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
 				// Neither process presence nor a second init backend may bypass a
 				// disabled or uninspectable native backend.
@@ -137,6 +144,24 @@ func writeAtdInitLinks(t *testing.T, dir string, enabled bool) {
 		if err := os.Symlink("../init.d/atd", filepath.Join(rc, "S01atd")); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSysVAtdLinksDistinguishDisabledFromBroken(t *testing.T) {
+	dir := t.TempDir()
+	writeAtdInitLinks(t, dir, true)
+	script := filepath.Join(dir, "init.d", "atd")
+	if err := os.Chmod(script, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := sysVAtdLinksEnabled(dir); enabled || err != nil {
+		t.Fatalf("non-executable script: enabled=%v error=%v", enabled, err)
+	}
+	if err := os.Remove(script); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := sysVAtdLinksEnabled(dir); enabled || err == nil || !strings.Contains(err.Error(), "S01atd") {
+		t.Fatalf("dangling link: enabled=%v error=%v", enabled, err)
 	}
 }
 

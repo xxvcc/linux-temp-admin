@@ -49,7 +49,7 @@ After installation, run:
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin doctor
 ```
 
-`doctor` checks dependencies, kernel capabilities, the package manager, sudoers, the init system, the SSH port, and public-key login conditions.
+`doctor` checks dependencies, kernel capabilities, the package manager, sudoers, the init system, the SSH port, and public-key login conditions. After an interruption, use it to check for unresolved credential delivery or a pending sshd reload. If the deletion record and live account generations differ, keep the record and verify the identity. Even `--force` cannot delete that account.
 
 ## Create and deliver an invite
 
@@ -105,6 +105,8 @@ Once access is revoked and quarantine is established, the command returns `0`. I
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin cleanup-expired --compact
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin uninstall    # Remove managed accounts and the tool
 ```
+
+If an account identity changes after confirmation, uninstall refuses to revoke that account. Review the updated inventory before retrying.
 
 The interface defaults to Chinese. The first interactive run offers Chinese or English, and the menu can switch languages later. Use `--lang zh` or `--lang en` for one invocation.
 

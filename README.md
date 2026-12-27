@@ -49,7 +49,7 @@ curl -fsSL https://dl.ll.cd/linux-temp-admin/install.sh | /usr/bin/sudo /bin/sh 
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin doctor
 ```
 
-`doctor` 会检查依赖、内核能力、包管理器、sudoers、init 系统、SSH 端口和公钥登录条件。
+`doctor` 会检查依赖、内核能力、包管理器、sudoers、init 系统、SSH 端口和公钥登录条件。中断后可用它查找未完成的凭据交付和待重载的 sshd 配置。若删除记录与当前账号世代不符，请保留登记并核对身份，`--force` 也不能删除该账号。
 
 ## 创建和交付邀请
 
@@ -105,6 +105,8 @@ curl -fsSL https://dl.ll.cd/linux-temp-admin/install.sh | /usr/bin/sudo /bin/sh 
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin cleanup-expired --compact
 /usr/bin/sudo /usr/local/sbin/linux-temp-admin uninstall    # 卸载并处理受管账号
 ```
+
+如果确认后账号身份发生变化，卸载会拒绝处理该账号。请核对最新清单再重试。
 
 界面默认中文。第一次交互运行时可以选择中文或 English，之后可在菜单中切换；单次运行也可以加 `--lang zh` 或 `--lang en`。
 

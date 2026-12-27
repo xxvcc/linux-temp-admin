@@ -35,6 +35,23 @@ func TestValidScheduleAcceptsExactCurrentAtJob(t *testing.T) {
 	}
 }
 
+func TestValidScheduleRejectsSharedAtJob(t *testing.T) {
+	sys := &fakeSystem{}
+	s := newScheduler(t.TempDir(), sys)
+	target := s.RevokeCommand("xxvcc-a1", 1001, testGeneration)
+	for _, other := range []string{
+		s.RevokeCommand("xxvcc-b2", 1002, strings.Repeat("b", 32)),
+		s.RevokeCommand("xxvcc-a1", 1001, strings.Repeat("b", 32)),
+		s.revokeAtNeedle("xxvcc-b2") + " --unknown",
+	} {
+		sys.atJobs = []AtJob{{ID: "42", Body: target + "\n" + other + "\n", ScheduledAt: validTestDeadline}}
+		valid, err := s.ValidSchedule("xxvcc-a1", 1001, testGeneration, "at:42", validTestDeadline)
+		if valid || err != nil {
+			t.Errorf("job shared with %q returned valid=%v err=%v, want false, nil", other, valid, err)
+		}
+	}
+}
+
 func TestReadScheduleFileRejectsFIFOWithoutBlocking(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "schedule.timer")
 	if err := unix.Mkfifo(path, 0o644); err != nil {

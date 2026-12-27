@@ -127,20 +127,18 @@ type teardownAccount struct {
 	name           string
 	exists         bool
 	witnesses      []witness
-	recovery       deletionRecoveryState
 	registryFound  bool
 	registryRecord registry.Record
 	passwd         user.Passwd
 }
 
-type deletionRecoveryState uint8
-
-const (
-	noDeletionRecovery deletionRecoveryState = iota
-	absentDeletionRecovery
-	boundDeletionRecovery
-	manualDeletionRecovery
-)
+// Classify the same snapshot used to display and confirm the teardown plan.
+func (acc teardownAccount) identityState() registeredAccountState {
+	if !acc.registryFound {
+		return registeredUnknown
+	}
+	return classifyRegisteredAccount(acc.registryRecord, acc.passwd, acc.exists, nil)
+}
 
 // teardownPlan is what an uninstall would do, gathered before anything is
 // touched. It is built first and shown first: everything it reports is something
@@ -262,19 +260,8 @@ func (a *App) teardownPlan(purgeAudit, force bool) teardownPlan {
 			addInventoryErr(fmt.Errorf("%s %s: %w", a.P.M("读取账号失败", "reading account"), n, err))
 		}
 		rec, registered := records[n]
-		recovery := noDeletionRecovery
-		if registered && rec.DeletionStarted && err == nil {
-			switch {
-			case !exists:
-				recovery = absentDeletionRecovery
-			case rec.IdentityBound && deletionRecordMatchesPasswd(rec, pw):
-				recovery = boundDeletionRecovery
-			default:
-				recovery = manualDeletionRecovery
-			}
-		}
 		plan.accounts = append(plan.accounts, teardownAccount{
-			name: n, exists: exists, witnesses: ws, recovery: recovery,
+			name: n, exists: exists, witnesses: ws,
 			registryFound: registered, registryRecord: rec, passwd: pw,
 		})
 	}
@@ -404,14 +391,14 @@ func (a *App) printTeardownPlan(p teardownPlan, opts uninstallOptions) {
 		)
 		for _, acc := range p.accounts {
 			state := a.P.M("缺失（仅剩痕迹）", "gone (leftovers only)")
-			switch acc.recovery {
-			case absentDeletionRecovery:
+			switch acc.identityState() {
+			case registeredRecoveryAbsent:
 				state = a.P.M("缺失（删除恢复待完成）", "gone (deletion recovery pending)")
-			case boundDeletionRecovery:
+			case registeredRecoveryBound, registeredQuarantine:
 				state = a.P.M("存在（删除世代已绑定）", "live (deletion generation bound)")
-			case manualDeletionRecovery:
+			case registeredRecoveryManual:
 				state = a.P.M("存在（删除恢复需人工）", "live (manual deletion recovery required)")
-			case noDeletionRecovery:
+			default:
 				if acc.exists {
 					state = a.P.M("存在（身份核验后尝试撤销）", "live (revoke after identity checks)")
 				}
@@ -552,18 +539,15 @@ func (a *App) authorizeUninstall(plan teardownPlan, opts uninstallOptions) bool 
 		return false
 	}
 
-	// A live UID-only (or mismatched) deletion witness proves only that a prior
-	// operator reached the userdel boundary; it does not prove that today's
-	// same-name account is the one they approved. Bulk uninstall is unattended per
-	// account, so refuse the whole operation before touching any host state. The
-	// operator must recover it through an interactive revoke --force confirmation.
+	// Only matching generation-bound recovery can proceed unattended.
+	// Check the entire plan before touching grants or other accounts.
 	for _, acc := range plan.accounts {
-		if acc.recovery != manualDeletionRecovery {
+		if acc.identityState() != registeredRecoveryManual {
 			continue
 		}
 		a.errorf("%s %s", a.P.M(
-			"拒绝卸载：活账号的删除恢复见证未绑定当前世代；已保留账号、命令和状态。请先人工核查并交互执行 linux-temp-admin revoke --force：",
-			"refusing to uninstall: a live account has a deletion-recovery witness that is not bound to its current generation; the account, command, and state were kept. Inspect it and complete an interactive linux-temp-admin revoke --force first:"), acc.name)
+			"拒绝卸载，已保留命令和状态。账号 "+acc.name+" 的删除恢复见证未绑定当前世代或已不匹配。",
+			"Refusing to uninstall. The command and state were kept. The deletion-recovery witness for "+acc.name+" is not bound to its current generation or no longer matches."), a.deletionRecoveryAdvice(acc.registryRecord, acc.passwd))
 		return false
 	}
 
@@ -653,8 +637,9 @@ func liveTeardownAccountAuthorized(acc teardownAccount) bool {
 	if !acc.exists || !acc.registryFound || !hasRegistryWitness(acc) {
 		return false
 	}
-	state := classifyRegisteredAccount(acc.registryRecord, acc.passwd, true, nil)
-	return state == registeredActive || state == registeredFirstFieldWitness || state == registeredQuarantine || state == registeredRecoveryBound
+	// A missing shell or reserved name would fail deletion only after
+	// earlier accounts in the same plan had already been removed.
+	return acc.identityState().completedIdentity() && deletionRecordMatchesPasswd(acc.registryRecord, acc.passwd)
 }
 
 func sameTeardownPlan(a, b teardownPlan) bool {
@@ -664,7 +649,8 @@ func sameTeardownPlan(a, b teardownPlan) bool {
 	}
 	for i := range a.accounts {
 		left, right := a.accounts[i], b.accounts[i]
-		if left.name != right.name || left.exists != right.exists || left.recovery != right.recovery ||
+		if left.name != right.name || left.exists != right.exists ||
+			(left.registryRecord.DeletionStarted && left.identityState() != right.identityState()) ||
 			left.registryFound != right.registryFound || left.registryRecord != right.registryRecord ||
 			!user.SameAccountIdentity(left.passwd, right.passwd) || len(left.witnesses) != len(right.witnesses) {
 			return false
@@ -678,32 +664,45 @@ func sameTeardownPlan(a, b teardownPlan) bool {
 	return true
 }
 
-// teardown executes the plan. Order is the whole design: every step leaves the
-// host no worse than it found it, and the binary goes last because everything
-// that could still need a manager needs the manager to exist.
+// teardown runs under the lifecycle lock with the freshly confirmed plan.
+// Keep state and the command available until every revoke is accounted for.
+// Once the command is gone, even a failed purge must stop the interactive menu.
 func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
-	force, purgeAudit := opts.force, opts.purgeAudit
-	// Each account goes through the ordinary revoke — the same path, the same
-	// protections, the same audit trail. Nothing here reimplements deletion.
-	//
-	// --yes, because the operator already confirmed this whole teardown once
-	// against the printed plan; asking again per account would be N prompts for a
-	// decision already made, on a shared stdin.
-	//
-	// --force, and this is load-bearing rather than incidental: the inventory is a
-	// union of witnesses precisely to catch an account with NO registry row — one
-	// whose row was lost, a v1 account, one named only by its sudo grant. Bare
-	// revoke REFUSES an unregistered account ("use --force"), so without this the
-	// teardown would turn away exactly the account the inventory worked hardest to
-	// find, and then — correctly — refuse to remove the binary while that account
-	// survived, so the uninstall could never complete. --confirm-force is the token
-	// bare revoke also demands for an unregistered --force --yes; here the operator
-	// confirmed the whole named plan once, which is the same assurance per account.
-	// revoke's protections (protected targets, the UID proof) are UNaffected by
-	// --force and still refuse a real non-managed account — that is what the
-	// survivor check below is for.
-	var failedRevokes []string
-	var skipped int
+	failed, skipped := a.revokePlannedAccounts(plan, opts)
+	left, ok := a.checkTeardownResidue(opts, failed)
+	if !ok {
+		return statusResult(1)
+	}
+	if !a.clearTimerStampsAndMarkUninstalled() {
+		return statusResult(1)
+	}
+	result := a.removeStateAndCommand(opts.force)
+	if result.status != 0 {
+		return result
+	}
+	if !a.finishUninstallAudit(opts, len(plan.accounts)-skipped, skipped) {
+		result.status = 1
+		return result
+	}
+
+	// The accounts --ignore-foreign-markers deliberately left behind are still
+	// live. The warning that named them printed before the YES prompt and has
+	// scrolled away by now, so this line is the operator's last word on the host
+	// — it must not say they are gone.
+	if len(left) > 0 {
+		a.success(a.P.M(
+			fmt.Sprintf("已卸载：授权、自动删除任务、状态与命令均已移除。以下 %d 个仅由 passwd 标记指认的账号按 --ignore-foreign-markers 保留，未被删除，请人工处理：%s",
+				len(left), strings.Join(left, ", ")),
+			fmt.Sprintf("uninstalled: the grants, the auto-delete tasks, the state and the command are gone. %d account(s) named only by a passwd marker were left in place by --ignore-foreign-markers and must be dealt with by hand: %s",
+				len(left), strings.Join(left, ", "))))
+		return result
+	}
+	a.success(a.P.M("已卸载：临时账号、授权、自动删除任务、状态与命令均已移除。",
+		"uninstalled: the temporary accounts, their grants, their auto-delete tasks, the state and the command are gone."))
+	return result
+}
+
+func (a *App) revokePlannedAccounts(plan teardownPlan, opts uninstallOptions) (failedRevokes []string, skipped int) {
 	for _, acc := range plan.accounts {
 		if plan.ignores(opts, acc) {
 			// Explicitly excused by --ignore-foreign-markers, and authorizeUninstall
@@ -743,31 +742,23 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 			failedRevokes = append(failedRevokes, acc.name)
 			continue
 		}
-		if rc := a.revokeLocked([]string{"--user", acc.name, "--yes", "--force", "--confirm-force", acc.name}); rc != 0 {
+		if rc := a.revokeForUninstallLocked(acc); rc != 0 {
 			failedRevokes = append(failedRevokes, acc.name)
 		}
 	}
+	return failedRevokes, skipped
+}
 
-	// Re-inventory from scratch and also retain every revoke failure. Two things
-	// the point-in-time plan and a user.Exists check both miss:
-	//   - an artifact revoke could not remove — a NOPASSWD grant wedged with
-	//     chattr +i, an EPERM, a path swapped for a non-empty dir. The account is
-	//     gone, so user.Exists reports no survivor, but the passwordless-root file
-	//     re-arms the instant the name is reused. sudoers.Remove returns its error
-	//     precisely so this cannot be called done; the fresh Sudoers.All witness is
-	//     what observes it.
-	//   - an account created by a concurrent invite between the plan and now, whose
-	//     auto-revoke task points at the binary we are about to remove.
-	// A witness that names ANYTHING — an account, a grant, an exception, a unit —
-	// blocks the binary, exactly as a surviving account does. An unreadable witness
-	// blocks too. So does a failed revoke even when no disk artifact remains: a
-	// systemd timer can remain active in manager memory after its unit file vanished.
-	residual := a.teardownPlan(purgeAudit, force)
+// Rebuild the inventory even after failed revokes. A grant can outlive its
+// account, and a timer can remain active after its unit file disappeared.
+// Only explicitly ignored marker-only accounts may be reported as left in place.
+func (a *App) checkTeardownResidue(opts uninstallOptions, failedRevokes []string) (left []string, ok bool) {
+	residual := a.teardownPlan(opts.purgeAudit, opts.force)
 	if residual.inventoryErr != nil {
 		a.errorf("%s: %v", a.P.M("无法确认账号与授权已全部清除，卸载中止（命令与状态已保留）",
 			"cannot confirm every account and grant is gone; the uninstall stopped (command and state kept)"), residual.inventoryErr)
 		a.audit("uninstall", "", "fail", "re-inventory error: "+residual.inventoryErr.Error(), nil)
-		return statusResult(1)
+		return nil, false
 	}
 	// Block only on residue that carries privilege: a live account, or a leftover
 	// grant / exception / unit. A residual entry named ONLY by a registry row whose
@@ -808,7 +799,7 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 			"已保留已安装的命令和状态目录，卸载中止。留着一个带 sudo 的授权却删掉唯一能清理它的命令，比不卸载更糟。请先手动处理，再重试。",
 			"the installed command and the state directory were kept, and the uninstall stopped. Leaving a sudo grant behind while deleting the only thing that can clean it up is worse than not uninstalling. Deal with these by hand and retry."))
 		a.audit("uninstall", "", "fail", "residual: "+strings.Join(residual.names(), " ")+"; failed revokes: "+strings.Join(failedRevokes, " "), nil)
-		return statusResult(1)
+		return nil, false
 	}
 	// The re-inventory exists to catch state that changed since the plan was
 	// approved, and an install path that became unremovable in that window is
@@ -820,9 +811,12 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 		a.warnf("%s", a.P.M("先处理该路径（或用 --force 明确接受），再重试——否则卸载会删光账号与状态却卡在最后一步。",
 			"resolve that path (or pass --force to accept it explicitly) and retry — otherwise the uninstall would remove every account and all state, then stop at the last step."))
 		a.audit("uninstall", "", "fail", "install path became unremovable after the plan: "+residual.binaryBlocker, nil)
-		return statusResult(1)
+		return nil, false
 	}
+	return residual.ignoredForeignMarkers(opts), true
+}
 
+func (a *App) clearTimerStampsAndMarkUninstalled() bool {
 	// Releases before the persistent-timer cleanup fix could leave an inert
 	// stamp after both the account and its unit files were gone. There is no
 	// username witness left to feed through revoke, so sweep this tool's timer
@@ -833,7 +827,7 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 			a.errorf("%s: %v", a.P.M("无法清除旧版 systemd 定时器时间戳，卸载中止（命令与状态已保留）",
 				"cannot remove legacy systemd timer timestamps; the uninstall stopped (command and state kept)"), err)
 			a.audit("uninstall", "", "fail", "timer timestamp cleanup failed: "+err.Error(), nil)
-			return statusResult(1)
+			return false
 		}
 	}
 
@@ -852,10 +846,14 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 				a.errorf("%s: %v", a.P.M("无法写入卸载状态标记；状态与命令均已保留，以阻止排队中的旧进程重新启用工具",
 					"cannot record the uninstall-state marker; state and command were kept so a queued older process cannot re-enable the tool"), err)
 				a.audit("uninstall", "", "fail", "uninstall marker write failed: "+err.Error(), nil)
-				return statusResult(1)
+				return false
 			}
 		}
 	}
+	return true
+}
+
+func (a *App) removeStateAndCommand(force bool) commandResult {
 	if err := a.removeStateDir(force); err != nil {
 		a.errorf("%s: %v", a.P.M("删除状态目录失败；工具已标记为卸载并保留命令，以便修复后重试",
 			"removing the state directory failed; the tool is marked uninstalled and the command was kept so uninstall can be retried after repair"), err)
@@ -879,43 +877,32 @@ func (a *App) teardown(plan teardownPlan, opts uninstallOptions) commandResult {
 		a.audit("uninstall", "", "fail", "binary removal failed: "+err.Error(), map[string]string{"removed": fmt.Sprint(removed)})
 		return commandResult{status: 1, applied: removed}
 	}
+	return commandResult{applied: true}
+}
+
+func (a *App) finishUninstallAudit(opts uninstallOptions, accounts, skipped int) bool {
 	fields := map[string]string{
-		"accounts": fmt.Sprint(len(plan.accounts) - skipped), "skipped": fmt.Sprint(skipped), "purged": "no",
+		"accounts": fmt.Sprint(accounts), "skipped": fmt.Sprint(skipped), "purged": "no",
 	}
-	if purgeAudit {
+	if opts.purgeAudit {
 		// Record the complete outcome before purging; logging after a successful
 		// purge would recreate the directory and turn "purge" into "keep one line".
 		fields["purged"] = "requested"
 		a.audit("uninstall", "", "pending", "core teardown complete; audit purge pending", fields)
-		if err := a.removeAuditDir(force); err != nil {
+		if err := a.removeAuditDir(opts.force); err != nil {
 			a.errorf("%s: %v", a.P.M("删除审计日志失败；命令已卸载但清理未完整完成",
 				"removing the audit log failed; the command is uninstalled but cleanup is incomplete"), err)
 			// Keep the logger live. A failed recursive removal may be partial, and this
 			// failure is exactly the event the surviving/recreated log must retain.
 			a.audit("uninstall", "", "fail", "audit purge failed: "+err.Error(), nil)
-			return commandResult{status: 1, applied: true}
+			return false
 		}
 		a.info(a.P.M("已删除审计日志："+a.AuditLogDir, "removed the audit log: "+a.AuditLogDir))
 		a.Audit = nil
 	} else {
 		a.audit("uninstall", "", "ok", a.InstallPath, fields)
 	}
-
-	// The accounts --ignore-foreign-markers deliberately left behind are still
-	// live. The warning that named them printed before the YES prompt and has
-	// scrolled away by now, so this line is the operator's last word on the host
-	// — it must not say they are gone.
-	if left := residual.ignoredForeignMarkers(opts); len(left) > 0 {
-		a.success(a.P.M(
-			fmt.Sprintf("已卸载：授权、自动删除任务、状态与命令均已移除。以下 %d 个仅由 passwd 标记指认的账号按 --ignore-foreign-markers 保留，未被删除，请人工处理：%s",
-				len(left), strings.Join(left, ", ")),
-			fmt.Sprintf("uninstalled: the grants, the auto-delete tasks, the state and the command are gone. %d account(s) named only by a passwd marker were left in place by --ignore-foreign-markers and must be dealt with by hand: %s",
-				len(left), strings.Join(left, ", "))))
-		return commandResult{applied: true}
-	}
-	a.success(a.P.M("已卸载：临时账号、授权、自动删除任务、状态与命令均已移除。",
-		"uninstalled: the temporary accounts, their grants, their auto-delete tasks, the state and the command are gone."))
-	return commandResult{applied: true}
+	return true
 }
 
 // removeStateDir deletes everything this tool kept under /var/lib, v1's files

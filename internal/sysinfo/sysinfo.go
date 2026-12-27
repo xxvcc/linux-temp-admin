@@ -200,9 +200,9 @@ func DetectSSHPort() (int, error) {
 		}
 	}
 
-	p, ok, configErr := sshPortFromConfig(sshdConfigPath)
+	p, found, configErr := sshPortFromConfig(sshdConfigPath)
 	if configErr == nil {
-		if ok {
+		if found {
 			if effectiveErr != nil {
 				return p, fmt.Errorf("effective SSH port probe failed; static sshd_config suggests port %d: %w", p, effectiveErr)
 			}
@@ -219,11 +219,14 @@ func DetectSSHPort() (int, error) {
 	if errors.Is(configErr, os.ErrNotExist) && effectiveErr == nil {
 		return 22, nil
 	}
+	if !found {
+		p = 22
+	}
 	configErr = fmt.Errorf("read SSH port from %s: %w", sshdConfigPath, configErr)
 	if effectiveErr != nil {
-		return 22, errors.Join(effectiveErr, configErr)
+		return p, errors.Join(effectiveErr, configErr)
 	}
-	return 22, configErr
+	return p, configErr
 }
 
 func sshPortFromSshdT() (int, error) {
@@ -292,6 +295,8 @@ func sshdListenPorts(cfg *SSHDConfig) (map[int]struct{}, bool) {
 	return ports, true
 }
 
+// sshPortFromConfig reports a directly configured Port and whether one was
+// found. A non-nil error means any such value is only a hint for diagnostics.
 func sshPortFromConfig(path string) (int, bool, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -371,8 +376,10 @@ func sshPortFromConfig(path string) (int, bool, error) {
 	if limited.N == 0 {
 		return 0, false, fmt.Errorf("sshd config %s exceeds %d-byte limit", path, maxSSHDConfigBytes)
 	}
-	if !found && hasInclude {
-		return 0, false, fmt.Errorf("sshd config %s has active Include directives but no direct Port; static port detection is incomplete", path)
+	if hasInclude {
+		// An included ListenAddress can select a different port even when
+		// the main file specifies Port. Another Port can add more listeners.
+		return port, found, fmt.Errorf("sshd config %s has unexpanded Include directives; static port detection is incomplete", path)
 	}
 	return port, found, nil
 }

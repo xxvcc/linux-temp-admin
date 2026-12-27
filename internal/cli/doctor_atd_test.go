@@ -64,7 +64,7 @@ func TestDoctorRejectsRunningAtdWithoutPersistentEnablement(t *testing.T) {
 			t.Setenv("PATH", dir)
 			rec := registry.Record{User: name, UID: 1001, Generation: generation, IdentityBound: true,
 				Expires: expiry.Display(deadline), AutoRevoke: true, AutoUnit: "at:57"}
-			result := a.doctorScheduleValidity(doctorRegistryState{readable: true, records: []registry.Record{rec}})
+			result := a.doctorScheduleValidity([]accountObservation{a.observeAccount(rec)}, a.Scheduler.Inspect())
 			if (result.status() == 0) != enabled {
 				t.Fatalf("doctor status=%d enabled=%v diagnostics=%s", result.status(), enabled, errb.String())
 			}

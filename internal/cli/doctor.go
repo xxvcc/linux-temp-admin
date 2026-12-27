@@ -4,15 +4,17 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/xxvcc/linux-temp-admin/internal/buildinfo"
 	"github.com/xxvcc/linux-temp-admin/internal/config"
 	"github.com/xxvcc/linux-temp-admin/internal/expiry"
 	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
 	"github.com/xxvcc/linux-temp-admin/internal/registry"
+	"github.com/xxvcc/linux-temp-admin/internal/schedule"
 	"github.com/xxvcc/linux-temp-admin/internal/sysinfo"
 	"github.com/xxvcc/linux-temp-admin/internal/user"
-	"strings"
-	"time"
 )
 
 type doctorResult struct {
@@ -30,9 +32,28 @@ func (r doctorResult) status() int {
 	return 0
 }
 
+// A report owns its observations. Keep the original order for diagnostics,
+// and use the index only to match artifacts to registered names.
 type doctorRegistryState struct {
-	records  []registry.Record
-	readable bool
+	accounts []accountObservation
+	byName   map[string]int
+	readErr  error
+}
+
+func (s doctorRegistryState) lookup(name string) accountObservation {
+	if i, ok := s.byName[name]; ok {
+		return s.accounts[i]
+	}
+	// Unreadable inventory must never be treated as proof of an orphan.
+	return accountObservation{err: s.readErr}
+}
+
+func (s doctorRegistryState) keepGrants(name string) (bool, error) {
+	return s.lookup(name).keepGrants()
+}
+
+func (s doctorRegistryState) keepTask(name string) (bool, error) {
+	return s.lookup(name).keepTask()
 }
 
 func (a *App) doctor(args []string) int {
@@ -45,12 +66,17 @@ func (a *App) doctor(args []string) int {
 	var result doctorResult
 	result.merge(a.doctorBaseEnvironment())
 	result.merge(a.doctorSSHDProbe())
-	registryState, registryResult := a.doctorRegistryIdentity()
-	result.merge(registryResult)
-	result.merge(a.doctorRegistryMarkers(registryState))
-	result.merge(a.doctorOrphanedArtifacts())
-	result.merge(a.doctorScheduleValidity(registryState))
+	result.merge(a.doctorAccounts())
 	return result.status()
+}
+
+func (a *App) doctorAccounts() doctorResult {
+	registryState, result := a.doctorRegistryIdentity()
+	result.merge(a.doctorRegistryMarkers(registryState))
+	tasks := a.Scheduler.Inspect()
+	result.merge(a.doctorOrphanedArtifacts(registryState, tasks))
+	result.merge(a.doctorScheduleValidity(registryState.accounts, tasks))
+	return result
 }
 
 func (a *App) doctorBaseEnvironment() doctorResult {
@@ -159,18 +185,16 @@ func (a *App) doctorSSHDProbe() doctorResult {
 }
 
 func (a *App) doctorRegistryIdentity() (doctorRegistryState, doctorResult) {
-	// Read the registry once and inspect the account identity recorded in every
-	// row. A pending or legacy row is recovery evidence, not authority to delete a
-	// live account; a UID/GECOS mismatch means the name now resolves to something
-	// other than the completed identity this tool recorded.
-	state := doctorRegistryState{readable: a.Registry == nil}
+	var state doctorRegistryState
 	var result doctorResult
 	if a.Registry == nil {
+		state.readErr = errors.New("no registry available")
 		return state, result
 	}
 
-	records, err := a.Registry.List()
+	report, err := a.Registry.Inspect()
 	if err != nil {
+		state.readErr = err
 		if errors.Is(err, registry.ErrRegistryLost) {
 			a.warnf("%s: %v", a.P.M(
 				"登记表数据文件缺失，但身份序列证明此前已使用过本工具。请从可信备份恢复登记表，并核对身份序列和现有授权，切勿创建空表",
@@ -181,9 +205,7 @@ func (a *App) doctorRegistryIdentity() (doctorRegistryState, doctorResult) {
 		result.fail()
 		return state, result
 	}
-	state.records = records
-	state.readable = true
-	if integrityErr := a.Registry.CheckIntegrity(); integrityErr != nil {
+	if integrityErr := report.IntegrityErr; integrityErr != nil {
 		if errors.Is(integrityErr, registry.ErrIdentitySequenceMissing) {
 			a.warnf("%s", a.P.M(
 				"v5 登记表缺少 identity-sequence；邀请和登记变更已失败关闭。不要手工创建该文件。请先从可信历史独立确定本工具曾预留的最高 UID/GID，再运行 `linux-temp-admin recover-identity-sequence --highest <N>`。",
@@ -195,13 +217,29 @@ func (a *App) doctorRegistryIdentity() (doctorRegistryState, doctorResult) {
 		}
 		result.fail()
 	}
-	for _, rec := range records {
-		result.merge(a.doctorRegisteredAccountIdentity(rec))
+	state.accounts = make([]accountObservation, len(report.Records))
+	state.byName = make(map[string]int, len(report.Records))
+	for i, rec := range report.Records {
+		state.accounts[i] = a.observeAccount(rec)
+		state.byName[rec.User] = i
+		result.merge(a.doctorRegisteredAccountIdentity(state.accounts[i]))
+	}
+	unmatched, err := a.Registry.UnmatchedDeliveryMarkers(report.Records)
+	if err != nil {
+		a.warnf("%s: %v", a.P.M("无法盘点凭据交付标记", "cannot inventory delivery markers"), err)
+		result.fail()
+	}
+	for _, name := range unmatched {
+		a.warnf("%s", a.P.M(
+			"账号 "+name+" 的交付标记没有可核对的完整登记，已阻止同名邀请。请保留标记，并对照可信备份核查账号和登记。标记本身不能授权删除账号。",
+			"No completed registry identity matches the delivery marker for "+name+". Name reuse is blocked. Preserve the marker and check the account and registry against trusted backups. The marker alone cannot authorize deletion."))
+		result.fail()
 	}
 	return state, result
 }
 
-func (a *App) doctorRegisteredAccountIdentity(rec registry.Record) doctorResult {
+func (a *App) doctorRegisteredAccountIdentity(account accountObservation) doctorResult {
+	rec, pw := account.record, account.passwd
 	var result doctorResult
 	var unresolvedDelivery bool
 	if a.Registry != nil {
@@ -217,13 +255,12 @@ func (a *App) doctorRegisteredAccountIdentity(rec registry.Record) doctorResult 
 			result.fail()
 		}
 	}
-	pw, exists, lookupErr := a.lookupUser(rec.User)
-	if lookupErr != nil {
+	if lookupErr := account.err; lookupErr != nil {
 		a.warnf("%s %s: %v", a.P.M("无法验证登记账号身份：", "cannot verify registered account identity:"), rec.User, lookupErr)
 		result.fail()
 		return result
 	}
-	switch classifyRegisteredAccount(rec, pw, exists, nil) {
+	switch account.state {
 	case registeredRecoveryAbsent:
 		a.warnf("%s%s", a.P.M(
 			"删除事务已持久化且账号已不存在；见证允许重试按 UID 校验属主的邮件清扫，并仅在 SequentialID 已证明原私有 GID 时清理残留私有组；subuid/subgid 只验证、不猜测删除。请运行 linux-temp-admin revoke 完成恢复：",
@@ -239,9 +276,9 @@ func (a *App) doctorRegisteredAccountIdentity(rec registry.Record) doctorResult 
 			"登记的用户名和 UID 隔离截止时间为 "+rec.QuarantineUntil+"，账号为 ",
 			"recorded name and UID quarantine deadline is "+rec.QuarantineUntil+" for ") + rec.User)
 	case registeredRecoveryManual:
-		a.warnf("%s%s", a.P.M(
-			"活账号的删除恢复见证未绑定当前世代或已不匹配；自动删除、--yes 和卸载批量删除均被拒绝。人工核查后，请直接运行 linux-temp-admin revoke --force 并输入完整用户名：",
-			"the live account's deletion-recovery witness is unbound to the current generation or no longer matches; automatic deletion, --yes, and uninstall bulk deletion are refused. Inspect it, then invoke linux-temp-admin revoke --force directly and type the full username: "), rec.User)
+		a.warnf("%s %s", a.P.M(
+			"账号 "+rec.User+" 的删除恢复见证未绑定当前世代或已不匹配，拒绝自动和批量删除。",
+			"Deletion recovery for "+rec.User+" is unbound to the current generation or no longer matches. Automatic and bulk deletion are refused."), a.deletionRecoveryAdvice(rec, pw))
 		result.fail()
 	case registeredPending:
 		a.warnf("%s%s", a.P.M("登记仍是未完成的 pending 创建意图，不能证明当前账号身份：",
@@ -296,12 +333,8 @@ func (a *App) doctorRegistryMarkers(state doctorRegistryState) doctorResult {
 	// still the only durable witness for a permanent no-sudo/no-timer account after
 	// its registry row is lost. Compare markers only after a complete registry read
 	// can support a missing-row claim.
-	if a.Registry == nil || !state.readable {
+	if state.readErr != nil {
 		return result
-	}
-	registered := make(map[string]struct{}, len(state.records))
-	for _, rec := range state.records {
-		registered[rec.User] = struct{}{}
 	}
 	markerAccounts, err := a.listMarkerAccounts()
 	if err != nil {
@@ -310,7 +343,7 @@ func (a *App) doctorRegistryMarkers(state doctorRegistryState) doctorResult {
 		return result
 	}
 	for _, name := range markerAccounts {
-		if _, ok := registered[name]; ok {
+		if _, ok := state.byName[name]; ok {
 			continue
 		}
 		a.warnf("%s%s", a.P.M("账号带有本工具的生命周期标记，但登记表中没有对应记录；该标记只能用于发现异常，不能授权自动或批量删除：",
@@ -327,22 +360,44 @@ func (a *App) doctorSudoersDirectory() string {
 	return "/etc/sudoers.d"
 }
 
-func (a *App) doctorOrphanedArtifacts() doctorResult {
+func (a *App) doctorOrphanedArtifacts(state doctorRegistryState, tasks schedule.Inspection) doctorResult {
 	var result doctorResult
 	needsCompact := false
 	// An sshd exception that outlived its account is a standing loosening of the
 	// host's policy, and it re-arms the moment the username is reused.
 	if a.SSHD != nil {
-		if orphans, err := a.SSHD.Orphans(a.accountIsOursAndLive); err != nil {
+		files, err := a.SSHD.Inventory()
+		if err != nil {
 			a.warnf("%s: %v", a.P.M("无法扫描孤儿 sshd 例外", "cannot scan for orphaned sshd exceptions"), err)
 			result.fail()
-		} else if len(orphans) > 0 {
-			for _, u := range orphans {
+		}
+		for _, file := range files {
+			u := file.User
+			if file.RemovalPending {
+				a.warnf("%s%s", a.P.M("尚未确认 sshd 例外移除和配置重载，账号为 ",
+					"sshd exception removal and reload are unconfirmed for "), u)
+				result.fail()
+			}
+			live, err := state.keepGrants(u)
+			if err != nil {
+				a.warnf("%s %s: %v", a.P.M("无法核对 sshd 例外对应的账号", "cannot check account for sshd exception"), u, err)
+				result.fail()
+				continue
+			}
+			if live {
+				if file.RemovalPending {
+					a.warnf("%s", a.P.M(
+						"请核实撤销意图、账号身份和 sshd 配置。确认要撤销后重试 linux-temp-admin revoke --user "+u,
+						"Check the account identity and sshd configuration. If revocation was intended, retry linux-temp-admin revoke --user "+u))
+				}
+				continue
+			}
+			if !file.RemovalPending {
 				a.warnf("%s%s", a.P.M("孤儿 sshd 例外（账号不存在或身份无法验证）：",
 					"orphaned sshd exception (the account is absent or its identity is unverified): "), a.SSHD.FilePath(u))
+				result.fail()
 			}
 			needsCompact = true
-			result.fail()
 		}
 	}
 	sudoersDir := a.doctorSudoersDirectory()
@@ -355,7 +410,7 @@ func (a *App) doctorOrphanedArtifacts() doctorResult {
 	// An orphaned NOPASSWD drop-in is the most dangerous leftover the tool can
 	// produce: it re-arms full root the moment its username is reused.
 	if a.Sudoers != nil {
-		if orphans, err := a.Sudoers.Orphans(a.accountIsOursAndLive); err != nil {
+		if orphans, err := a.Sudoers.Orphans(state.keepGrants); err != nil {
 			a.warnf("%s: %v", a.P.M("无法扫描孤儿 sudo 授权", "cannot scan for orphaned sudo grants"), err)
 			result.fail()
 		} else if len(orphans) > 0 {
@@ -369,8 +424,8 @@ func (a *App) doctorOrphanedArtifacts() doctorResult {
 	}
 	// An orphaned auto-revoke unit keeps firing against a missing account, or
 	// against a removed binary after uninstall.
-	if a.Scheduler != nil {
-		if orphans, err := a.Scheduler.Orphans(a.accountNeedsAutoRevoke); err != nil {
+	if tasks != nil {
+		if orphans, err := tasks.Orphans(state.keepTask); err != nil {
 			a.warnf("%s: %v", a.P.M("无法扫描孤儿自动删除任务", "cannot scan for orphaned auto-delete tasks"), err)
 			result.fail()
 		} else if len(orphans) > 0 {
@@ -389,18 +444,18 @@ func (a *App) doctorOrphanedArtifacts() doctorResult {
 	return result
 }
 
-func (a *App) doctorScheduleValidity(state doctorRegistryState) doctorResult {
+func (a *App) doctorScheduleValidity(accounts []accountObservation, tasks schedule.Inspection) doctorResult {
 	var result doctorResult
 	// Prove that every live account marked for auto-revoke or quarantine has the
 	// exact task recorded for its UID and generation. A matching username alone is
 	// not health: a stale or modified task can target another generation or body.
-	if a.Scheduler == nil || a.Registry == nil || !state.readable {
+	if tasks == nil {
 		return result
 	}
 	var strandedAuto, strandedQuarantine []string
-	for _, r := range state.records {
-		_, exists, existsErr := a.lookupUser(r.User)
-		if existsErr != nil {
+	for _, account := range accounts {
+		r, exists := account.record, account.exists
+		if existsErr := account.err; existsErr != nil {
 			a.warnf("%s %s: %v", a.P.M("无法确认账号状态：", "cannot determine account state:"), r.User, existsErr)
 			result.fail()
 			continue
@@ -412,7 +467,7 @@ func (a *App) doctorScheduleValidity(state doctorRegistryState) doctorResult {
 				result.fail()
 				continue
 			}
-			valid, err := a.Scheduler.ValidQuarantine(r.User, r.UID, r.Generation, r.QuarantineUnit, deadline)
+			valid, err := tasks.ValidQuarantine(r.User, r.UID, r.Generation, r.QuarantineUnit, deadline)
 			if err != nil {
 				a.warnf("%s %s: %v", a.P.M("无法验证身份隔离任务：", "cannot verify identity-quarantine task:"), r.User, err)
 				result.fail()
@@ -432,7 +487,7 @@ func (a *App) doctorScheduleValidity(state doctorRegistryState) doctorResult {
 			result.fail()
 			continue
 		}
-		valid, err := a.Scheduler.ValidSchedule(r.User, r.UID, r.Generation, r.AutoUnit, deadline)
+		valid, err := tasks.ValidSchedule(r.User, r.UID, r.Generation, r.AutoUnit, deadline)
 		if err != nil {
 			a.warnf("%s %s: %v", a.P.M("无法验证自动删除任务：", "cannot verify auto-delete task:"), r.User, err)
 			result.fail()

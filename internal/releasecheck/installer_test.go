@@ -155,28 +155,33 @@ func TestInstallerStopsWhenFileLimitCannotBeSet(t *testing.T) {
 			continue
 		}
 		for _, tc := range []struct {
-			name string
-			body string
+			name  string
+			limit string
+			body  string
 		}{
 			{
-				name: "download",
+				name:  "download",
+				limit: "-f 2\n",
 				body: fmt.Sprintf(`
 FSIZE_BLOCK_BYTES=512
 FETCH_TIMEOUT_SECONDS=1
 CONNECT_TIMEOUT_SECONDS=1
 %s
-( fetch_once "https://example.invalid/bin" "$TEST_TMP/out" 1024 ) || :
+if fetch_once "https://example.invalid/bin" "$TEST_TMP/out" 1024 "$FETCH_TIMEOUT_SECONDS"; then
+  exit 90
+fi
 `, fetchFunction),
 			},
 			{
-				name: "candidate-probe",
+				name:  "candidate-probe",
+				limit: "-f 1\n",
 				body: fmt.Sprintf(`
 stage=/nonexistent-candidate
 tmp=$TEST_TMP
-if ! (
+if (
 %s
 ); then
-  :
+  exit 90
 fi
 `, probeBody),
 			},
@@ -195,7 +200,7 @@ fi
 				source := `set -eu
 PATH="$TEST_BIN:$PATH"
 export PATH
-ulimit() { return 1; }
+ulimit() { printf '%s\n' "$*" > "$TEST_TMP/limit"; return 1; }
 ` + tc.body + `
 [ ! -d "$TEST_MARKER" ]
 `
@@ -210,7 +215,10 @@ ulimit() { return 1; }
 					"TEST_MARKER="+filepath.Join(dir, "child-command-ran"),
 				)
 				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("file-limit failure reached a child command: %v\n%s", err, out)
+					t.Fatalf("file-limit failure did not stop cleanly: %v\n%s", err, out)
+				}
+				if got, err := os.ReadFile(filepath.Join(dir, "limit")); err != nil || string(got) != tc.limit {
+					t.Fatalf("ulimit invocation = %q, %v, want %q", got, err, tc.limit)
 				}
 			})
 		}

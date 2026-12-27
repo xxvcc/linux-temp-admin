@@ -440,6 +440,26 @@ func (m *Manager) removeFile(path string) error {
 // already gone, but the running daemon may still hold the exception until a
 // retry validates and reloads sshd.
 func (m *Manager) All() ([]string, error) {
+	files, err := m.Inventory()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = f.User
+	}
+	return names, nil
+}
+
+// AccountFiles groups the files for one username. A pending removal may
+// coexist with the drop-in if unlink failed, or survive it if reload failed.
+type AccountFiles struct {
+	User           string
+	RemovalPending bool
+}
+
+// Inventory preserves pending removal state for read-only diagnostics.
+func (m *Manager) Inventory() ([]AccountFiles, error) {
 	entries, err := readDir(m.Dir)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -447,7 +467,7 @@ func (m *Manager) All() ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("scan sshd drop-in directory %s: %w", m.Dir, err)
 	}
-	users := make(map[string]struct{})
+	pending := make(map[string]bool)
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, filePrefix) {
@@ -466,13 +486,13 @@ func (m *Manager) All() ([]string, error) {
 		if user == "" || !validate.Username(user) {
 			return nil, fmt.Errorf("managed sshd artifact has an invalid account name: %s", filepath.Join(m.Dir, name))
 		}
-		users[user] = struct{}{}
+		pending[user] = pending[user] || suffix == ".conf"+removePendingSuffix
 	}
-	out := make([]string, 0, len(users))
-	for user := range users {
-		out = append(out, user)
+	out := make([]AccountFiles, 0, len(pending))
+	for user, removalPending := range pending {
+		out = append(out, AccountFiles{User: user, RemovalPending: removalPending})
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].User < out[j].User })
 	return out, nil
 }
 

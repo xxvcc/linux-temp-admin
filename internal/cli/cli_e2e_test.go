@@ -96,15 +96,22 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("output unavailable") }
 
-type partialFailingWriter struct{ wrote int }
+type partialFailingWriter struct{ keyBytes int }
 
 func (w *partialFailingWriter) Write(p []byte) (int, error) {
 	if !bytes.Contains(p, []byte("----- BEGIN LINUX TEMP ADMIN INVITE -----")) {
 		return len(p), nil
 	}
-	n := len(p) / 2
-	w.wrote += n
-	return n, errors.New("output interrupted after a partial credential write")
+	// The import instructions alone can exceed half of the invitation.
+	// Simulate a short write inside the PEM payload without retaining it.
+	const begin = "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+	before, rest, ok := bytes.Cut(p, []byte(begin))
+	payload, _, ended := bytes.Cut(rest, []byte("-----END OPENSSH PRIVATE KEY-----"))
+	if !ok || !ended || len(payload) < 2 {
+		return 0, errors.New("expected an OpenSSH key in the test invite")
+	}
+	w.keyBytes = len(payload) / 2
+	return len(before) + len(begin) + w.keyBytes, errors.New("output interrupted after a partial credential write")
 }
 
 func mustExternalUserExists(t *testing.T, name string) bool {
@@ -230,7 +237,7 @@ func TestInviteThenRevokeEndToEnd(t *testing.T) {
 		t.Fatalf("authorized_keys: %v", err)
 	}
 	if !strings.HasPrefix(string(akBytes), "ssh-ed25519 ") {
-		t.Errorf("authorized_keys does not look like an ed25519 key: %q", akBytes)
+		t.Error("authorized_keys does not look like an ed25519 key")
 	}
 	if fi, _ := os.Lstat(ak); fi.Mode().Perm() != 0o600 {
 		t.Errorf("authorized_keys mode = %o, want 600", fi.Mode().Perm())
@@ -568,7 +575,7 @@ func TestInviteFixSSHDThenRevokeEndToEnd(t *testing.T) {
 		t.Error("sshd was never reloaded, so the grant could not have taken effect")
 	}
 	if !strings.Contains(out.String(), "Login: SSH key only (verified") {
-		t.Errorf("invite does not claim a verified key login:\n%s", out.String())
+		t.Error("invite does not claim a verified key login")
 	}
 
 	// --- revoke puts the host back ---

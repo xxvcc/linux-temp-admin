@@ -66,3 +66,33 @@ func TestDeliveryMarkerSurvivesRestartAndIsBoundToOneGeneration(t *testing.T) {
 		t.Fatal("accepted a symlink")
 	}
 }
+
+func TestUnmatchedDeliveryMarkersChecksNamesWithoutFollowingFiles(t *testing.T) {
+	s := newStore(t)
+	for _, name := range []string{"ops-z", "ops-a", "ops-b"} {
+		path := filepath.Join(s.Dir, "delivery-"+name+".pending")
+		if err := os.Symlink("missing", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records := []registry.Record{
+		{User: "ops-b", UID: 2100, IdentityBound: true},
+		{User: "ops-z", UID: 2101, Pending: true},
+	}
+	got, err := s.UnmatchedDeliveryMarkers(records)
+	if err != nil || strings.Join(got, ",") != "ops-a,ops-z" {
+		t.Fatalf("unmatched markers=%q err=%v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir, "delivery-bad name.pending"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UnmatchedDeliveryMarkers(records); err == nil {
+		t.Fatal("invalid marker name accepted")
+	}
+	if err := os.Chmod(s.Dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UnmatchedDeliveryMarkers(records); err == nil || strings.Contains(err.Error(), "invalid delivery marker") {
+		t.Fatalf("directory permissions must be checked before inventory: %v", err)
+	}
+}

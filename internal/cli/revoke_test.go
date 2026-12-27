@@ -13,6 +13,7 @@ import (
 	"github.com/xxvcc/linux-temp-admin/internal/audit"
 	"github.com/xxvcc/linux-temp-admin/internal/config"
 	"github.com/xxvcc/linux-temp-admin/internal/fsutil"
+	"github.com/xxvcc/linux-temp-admin/internal/lifecycle"
 	"github.com/xxvcc/linux-temp-admin/internal/registry"
 	"github.com/xxvcc/linux-temp-admin/internal/schedule"
 	"github.com/xxvcc/linux-temp-admin/internal/sshdconf"
@@ -558,6 +559,62 @@ func TestInteractiveLegacyRecoveryRefusesLowUIDWithAndWithoutRecordedUID(t *test
 	}
 }
 
+func TestUninstallRevokeRejectsInvalidNamesBeforeLookup(t *testing.T) {
+	for _, name := range []string{"", "--yes", "bad/name"} {
+		a, _, errb := newTestApp(t, "")
+		a.Registry = nil // even a registry lookup is too early
+		if rc := a.revokeForUninstallLocked(teardownAccount{name: name}); rc != 1 ||
+			!strings.Contains(errb.String(), "invalid username") {
+			t.Errorf("name=%q rc=%d error=%q", name, rc, errb.String())
+		}
+	}
+}
+
+func TestUninstallRevokeDrainsQuarantineUnderLifecycleLock(t *testing.T) {
+	const generation = "0123456789abcdef0123456789abcdef"
+	a, _, errb := uninstallHost(t)
+	a.Lifecycle = lifecycle.New(filepath.Join(t.TempDir(), "lock"))
+	pw := user.Passwd{
+		Name: "xxvcc-quarantine", UID: 1001, GID: 1001,
+		GECOS: config.ManagedGenerationGECOSPrefix + generation,
+		Home:  "/home/xxvcc-quarantine", Shell: "/bin/sh",
+	}
+	if err := a.Registry.Init(); err != nil {
+		t.Fatal(err)
+	}
+	reserveTestIdentity(t, a, pw.UID)
+	rec := registry.Record{User: pw.Name, UID: pw.UID, Generation: generation, IdentityBound: true, Port: 22}
+	if err := a.Registry.Record(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Registry.BeginQuarantine(pw.Name, pw.UID, generation, quarantineDeadline(a.Now()), config.QuarantineUnitPrefix+pw.Name); err != nil {
+		t.Fatal(err)
+	}
+	fake, events, present := newOrderedTeardownApp(t, pw, 0, nil)
+	a.Users, a.LookupUser, a.HostOperations = fake.Users, fake.LookupUser, fake.HostOperations
+	a.DrainScheduledJobs = func() error {
+		if release, err := a.Lifecycle.TryAcquireShared(); !errors.Is(err, lifecycle.ErrBusy) {
+			if release != nil {
+				_ = release()
+			}
+			t.Fatalf("synchronous drain without exclusive lifecycle lock: %v", err)
+		}
+		return fake.DrainScheduledJobs()
+	}
+	installLegacyScheduledCancellation(t, a, revokeTestScheduleSystem{hasSystemctl: true})
+	a.Audit = &audit.Logger{Dir: a.AuditLogDir, File: filepath.Join(a.AuditLogDir, "audit.log")}
+	result := a.uninstallResult([]string{"--yes", "--remove-users"})
+	if result.status != 0 || !result.applied || *present {
+		t.Fatalf("uninstall=%+v present=%t stderr=%q", result, *present, errb.String())
+	}
+	requireTeardownEvents(t, *events, "chage", "usermod", "kill", "clear", "drain", "kill", "clear",
+		"mail", "home", "kill", "clear", "home", "userdel", "mail")
+	log, err := os.ReadFile(a.Audit.File)
+	if err != nil || !strings.Contains(string(log), `"action":"account.delete","target":"`+pw.Name+`","result":"ok"`) {
+		t.Fatalf("missing successful revoke audit: %q, %v", log, err)
+	}
+}
+
 func TestLegacyRecoveryRejectsNonInteractiveAndInternalAuthorities(t *testing.T) {
 	requireRootRegistryFixture(t)
 	const (
@@ -567,25 +624,29 @@ func TestLegacyRecoveryRejectsNonInteractiveAndInternalAuthorities(t *testing.T)
 	for _, tc := range []struct {
 		name     string
 		stdinTTY bool
-		run      func(*App) int
+		marker   string
+		run      func(*App, teardownAccount) int
 	}{
 		{
-			name: "yes", stdinTTY: true,
-			run: func(a *App) int {
+			name: "yes", stdinTTY: true, marker: config.ManagedGenerationGECOSPrefix + generation,
+			run: func(a *App, _ teardownAccount) int {
 				return a.revokeOptionsLocked(revokeOptions{
 					username: username, yes: true, force: true, confirmForce: username,
 				})
 			},
 		},
 		{
-			name: "uninstall internal", stdinTTY: true,
-			run: func(a *App) int {
-				return a.revokeLocked([]string{"--user", username, "--yes", "--force", "--confirm-force", username})
-			},
+			name: "uninstall internal", stdinTTY: true, marker: config.ManagedGenerationGECOSPrefix + generation,
+			run: (*App).revokeForUninstallLocked,
 		},
 		{
-			name: "non TTY direct",
-			run: func(a *App) int {
+			// This fixed marker and matching UID would be eligible for interactive recovery.
+			name: "uninstall fixed marker", stdinTTY: true, marker: config.ManagedGECOS,
+			run: (*App).revokeForUninstallLocked,
+		},
+		{
+			name: "non TTY direct", marker: config.ManagedGenerationGECOSPrefix + generation,
+			run: func(a *App, _ teardownAccount) int {
 				return a.revokeOptionsLocked(revokeOptions{
 					username: username, force: true, manualInvocation: true, liveConfirmed: true,
 				})
@@ -595,19 +656,20 @@ func TestLegacyRecoveryRejectsNonInteractiveAndInternalAuthorities(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			pw := user.Passwd{
 				Name: username, UID: 1001, GID: 1001,
-				GECOS: config.ManagedGenerationGECOSPrefix + generation,
+				GECOS: tc.marker,
 				Home:  "/home/" + username, Shell: "/bin/sh",
 			}
 			a, _, _ := newTestApp(t, "")
 			a.StdinIsTTY = func() bool { return tc.stdinTTY }
-			setLegacyV2RevokeRegistry(t, a, username, 11, pw.UID, generation)
+			rec := setLegacyV2RevokeRegistry(t, a, username, 11, pw.UID, generation)
 			a.LookupUser = func(string) (user.Passwd, bool, error) { return pw, true, nil }
 			a.TerminateProcesses = func(int) error {
 				t.Fatal("unattended legacy identity reached process termination")
 				return nil
 			}
 
-			if rc := tc.run(a); rc != 1 {
+			acc := teardownAccount{name: username, exists: true, passwd: pw, registryFound: true, registryRecord: rec}
+			if rc := tc.run(a, acc); rc != 1 {
 				t.Fatalf("legacy recovery rc = %d, want refusal", rc)
 			}
 			if rec, found, err := a.Registry.Lookup(username); err != nil || !found || rec.IdentityBound {
@@ -1268,6 +1330,36 @@ func TestUnregisteredDeletionWitnessWriteFailureBlocksUserdel(t *testing.T) {
 	}
 	if !present || strings.Contains(strings.Join(events, ","), "userdel") {
 		t.Fatalf("witness failure reached userdel: present=%v events=%v", present, events)
+	}
+}
+
+func TestRevokeDoesNotHandOffAnIncompleteDeletionIdentity(t *testing.T) {
+	rec := registry.Record{User: "lta-incomplete", UID: 1501, Port: 22, Generation: strings.Repeat("a", 32), IdentityBound: true}
+	for _, tc := range []struct {
+		name, shell string
+		gid         int
+	}{
+		{"empty shell", "", rec.UID},
+		{"invalid primary group", "/bin/sh", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pw := user.Passwd{Name: rec.User, UID: rec.UID, GID: tc.gid, Home: "/home/" + rec.User, Shell: tc.shell,
+				GECOS: ",,,," + config.ManagedGenerationGECOSWitnessPrefix + rec.Generation}
+			a, _, diag := newTestApp(t, "")
+			setTestRegistryRecord(t, a, rec)
+			fake, events, present := newOrderedTeardownApp(t, pw, 0, nil)
+			a.Users, a.LookupUser, a.HostOperations = fake.Users, fake.LookupUser, fake.HostOperations
+			installLegacyScheduledCancellation(t, a, revokeTestScheduleSystem{hasSystemctl: true})
+			a.Scheduler.Now = a.Now
+			a.EnsureScheduledCommand = func() error { return nil }
+
+			rc := a.revokeOptionsLocked(revokeOptions{username: rec.User, manualInvocation: true, yes: true})
+			stored, found, err := a.Registry.Lookup(rec.User)
+			if rc != 1 || !*present || err != nil || !found || stored != rec {
+				t.Fatalf("revoke rc=%d present=%v found=%v record=%+v err=%v diagnostics=%s", rc, *present, found, stored, err, diag)
+			}
+			requireTeardownEvents(t, *events, "chage", "usermod", "kill", "clear", "drain", "kill", "clear")
+		})
 	}
 }
 

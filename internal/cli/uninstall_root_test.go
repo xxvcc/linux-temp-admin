@@ -1108,7 +1108,7 @@ func TestUninstallDoesNotDeleteLiveAccountNamedOnlyByStaleV1Row(t *testing.T) {
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
 	fixture := integrationtest.RequireUserAbsent(t, name)
-	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", "Local user", name); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(a.StateDir, filepath.Base(config.V1RegistryFile)),
@@ -1166,7 +1166,7 @@ func TestUninstallDoesNotDeleteLiveAccountNamedOnlyByArtifact(t *testing.T) {
 	a, _, errb := uninstallApp(t, "")
 	a.Users = user.New()
 	fixture := integrationtest.RequireUserAbsent(t, name)
-	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", config.ManagedGECOS, name); err != nil {
+	if err := fixture.Add("-m", "-s", "/bin/bash", "-c", "Local user", name); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, a.Sudoers.FilePath(name), name+" ALL=(ALL) NOPASSWD:ALL\n")

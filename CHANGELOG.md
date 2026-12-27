@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented here.
 
+## v2.11.0 - 2026-12-28
+
+- Bind each uninstall revocation to the confirmed account and registry
+  entry. Recheck absent names and stop incomplete identities from entering
+  a quarantine that cannot be finalized.
+- Preserve the registry row and retry task if an account disappears after
+  a grant was retained during compaction. Rerun cleanup after checking the
+  change.
+- Reject malformed expiry offsets and incomplete SSH listener data. Report
+  the actual deadline failure and preserve both errors if scheduling falls
+  back or sudo policy rollback fails.
+- Read the registry once and look up each registered account once per
+  `doctor` report. Keep live identity checks for changes to the system.
+- Consolidate account identity checks and separate the steps of uninstall,
+  invite rollback and registry compaction. Cover partial failures and retries.
+- Preserve shared `at` jobs on cancellation and rollback. Report ambiguous
+  revoke commands and SysV probe errors. Reuse the queue and atd checks
+  within one `doctor` report. Recognize Debian's `atspool` output directory.
+- Diagnose unmatched delivery markers and pending sshd removals. Give
+  interactive recovery instructions only for eligible UID-only deletion
+  records. Require an explicit port when static SSH detection cannot
+  expand an Include. Preserve wide characters on narrow terminals.
+- Reject all official mirror 3xx responses without switching sources.
+  Recheck directory durability when reusing an installation, prepare a
+  missing install directory before the upgrade probe, and refuse special
+  files even with `--force`.
+- Exercise the intended failure paths in installer, SSH, invite and
+  uninstall tests, including a short write inside a private key.
+
 ## v2.10.11 - 2026-12-16
 
 - Handle immediate cancellation during hidden key input, restore terminal

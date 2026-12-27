@@ -25,8 +25,17 @@ func TestCombinedOutputBoundsTimeOutputAndDescendants(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		start := time.Now()
 		_, err := CombinedOutput(helper(t, "sleep 30 & wait"), nil, Options{Timeout: 50 * time.Millisecond, MaxOutput: 32})
-		if !errors.Is(err, contextDeadlineExceeded()) || time.Since(start) > 2*time.Second {
+		if !errors.Is(err, contextDeadlineExceeded()) || !strings.Contains(err.Error(), "timed out after 50ms") || time.Since(start) > 2*time.Second {
 			t.Fatalf("timeout error=%v elapsed=%s", err, time.Since(start))
+		}
+	})
+	t.Run("shorter parent deadline", func(t *testing.T) {
+		path := helper(t, "exec sleep 30")
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := CombinedOutput(path, nil, Options{Context: ctx, Timeout: 15 * time.Second})
+		if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "after 15s") {
+			t.Fatalf("parent deadline reported as the command timeout: %v", err)
 		}
 	})
 	t.Run("output", func(t *testing.T) {

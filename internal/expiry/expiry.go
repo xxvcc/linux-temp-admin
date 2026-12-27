@@ -10,6 +10,7 @@ package expiry
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -68,6 +69,14 @@ func DisplayServerLocal(deadline time.Time) string {
 func ParseDisplay(value string) (time.Time, error) {
 	for _, layout := range []string{"2006-01-02 15:04:05 UTC", "2006-01-02 15:04:05 -0700", time.RFC3339} {
 		if deadline, err := time.Parse(layout, value); err == nil {
+			// time.Parse accepts offset hour 24 and normalizes minute 60
+			// into the next hour. Only numeric offsets end in digits here,
+			// so check their original minutes before trusting the instant.
+			const daySeconds = 24 * 60 * 60
+			_, offset := deadline.Zone()
+			if offset <= -daySeconds || offset >= daySeconds || strings.HasSuffix(value, "60") {
+				break
+			}
 			return deadline, nil
 		}
 	}

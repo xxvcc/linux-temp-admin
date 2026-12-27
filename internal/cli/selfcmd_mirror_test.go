@@ -118,6 +118,8 @@ func TestOfficialUpgradeMirrorFallbackBoundary(t *testing.T) {
 		wantGitHubLatest bool
 	}{
 		{name: "mirror success", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorSig: goodSig},
+		{name: "manifest redirect without location stops", manifestStatus: http.StatusFound, wantErr: true},
+		{name: "asset redirect without location stops", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusFound, wantErr: true},
 		{name: "mirror transport fallback", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusServiceUnavailable, mirrorSig: goodSig, wantGitHub: true},
 		{name: "mirror checksum stops", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorSig: goodSig, badChecksum: true, wantErr: true},
 		{name: "mirror verification stops", manifestStatus: http.StatusOK, manifestBody: manifest, mirrorSigStatus: http.StatusOK, mirrorSig: wrongSig, wantErr: true},

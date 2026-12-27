@@ -20,8 +20,8 @@ import (
 var ErrNotInstalled = errors.New("stable command is not installed")
 
 // Install atomically writes srcBytes to InstallPath as a root-owned 0755 binary.
-// It reports whether it actually wrote: a byte-identical target is left alone and
-// returns (false, nil). If the target differs and force is false, it refuses.
+// It reports whether it actually wrote. An identical, safe target keeps its
+// inode and its parent is synced. If the target differs and force is false, it refuses.
 func (m *Manager) Install(srcBytes []byte, force bool) (installed bool, err error) {
 	if err := ensureInstallDir(filepath.Dir(m.InstallPath)); err != nil {
 		return false, err
@@ -35,7 +35,7 @@ func (m *Manager) Install(srcBytes []byte, force bool) (installed bool, err erro
 			same, rerr := sameInstalledBytes(m.InstallPath, srcBytes)
 			if rerr == nil && same {
 				if installedFileMetadataSafe(fi) {
-					return false, nil // byte-identical and already root:root 0755
+					return false, m.syncInstallDir()
 				}
 				// Identical bytes do not make an attacker-writable or set-id binary
 				// safe. Rewrite atomically to normalize all metadata, even without
@@ -53,8 +53,8 @@ func (m *Manager) Install(srcBytes []byte, force bool) (installed bool, err erro
 				}
 				return false, fmt.Errorf("%s already exists and differs; use --force to replace", m.InstallPath)
 			}
-		} else if !force {
-			return false, fmt.Errorf("%s exists and is not a regular file; use --force to replace", m.InstallPath)
+		} else {
+			return false, fmt.Errorf("%s is not a regular file; refusing", m.InstallPath)
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return false, fmt.Errorf("inspect existing install target: %w", statErr)
@@ -124,6 +124,26 @@ func (m *Manager) writeRootFile(content []byte) error {
 		return m.WriteRootFile(m.InstallPath, content, 0o755)
 	}
 	return fsutil.WriteRootFile(m.InstallPath, content, 0o755)
+}
+
+// A retry can see the file already synced and renamed by WriteRootFile even
+// though its directory sync failed. Finish that step before reporting success
+// or letting the caller clear the uninstall marker. This call replaced nothing.
+func (m *Manager) syncInstallDir() error {
+	dir, err := os.OpenFile(filepath.Dir(m.InstallPath), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open install directory for sync: %w", err)
+	}
+	defer dir.Close()
+	if m.syncDirectory != nil {
+		err = m.syncDirectory(dir)
+	} else {
+		err = dir.Sync()
+	}
+	if err != nil {
+		return fmt.Errorf("sync existing install directory: %w", err)
+	}
+	return nil
 }
 
 // mutationResult preserves the crucial distinction exposed by DurabilityError:
@@ -221,6 +241,9 @@ func (m *Manager) applyUpgrade(candidate *UpgradeCandidate, force bool, previous
 			return result, fmt.Errorf("signed candidate has no static release-version witness; use --force only after independently confirming the historical binary")
 		}
 		if result.PreviousVersion != "" && !version.Greater(candidate.signedVersion, result.PreviousVersion) {
+			if err := m.syncInstallDir(); err != nil {
+				return result, err
+			}
 			result.Version = result.PreviousVersion
 			return result, nil // same/newer install; candidate was not executed
 		}

@@ -36,8 +36,8 @@ func TestSSHPortFromConfig(t *testing.T) {
 		{name: "commented", content: "#Port 2222\n"},
 		{name: "commented include", content: "# Include ports.conf\n"},
 		{name: "inline commented include", content: "PermitRootLogin no # Include ports.conf\n"},
-		{name: "include before direct port", content: "Include ports.conf\nPort 2224\n", want: 2224, ok: true},
-		{name: "direct port before include", content: "Port=2225\nInclude=ports.conf\n", want: 2225, ok: true},
+		{name: "include before direct port", content: "Include ports.conf\nPort 2224\n", want: 2224, ok: true, wantErr: true},
+		{name: "direct port before include", content: "Port=2225\nInclude=ports.conf\n", want: 2225, ok: true, wantErr: true},
 		{name: "active include without direct port", content: "Include ports.conf\n", wantErr: true},
 		{name: "active equals include without direct port", content: "Include=ports.conf\n", wantErr: true},
 		{name: "distinct ports need a choice", content: "Port 1000\nPort 2020\n", wantErr: true},
@@ -56,17 +56,8 @@ func TestSSHPortFromConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, ok, err := sshPortFromConfig(p)
-			if c.wantErr {
-				if err == nil || ok {
-					t.Fatalf("= (%d,%v,%v), want parse failure", got, ok, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != c.want || ok != c.ok {
-				t.Errorf("= (%d,%v), want (%d,%v)", got, ok, c.want, c.ok)
+			if got != c.want || ok != c.ok || (err != nil) != c.wantErr {
+				t.Errorf("sshPortFromConfig = (%d, %v, %v), want (%d, %v, error=%v)", got, ok, err, c.want, c.ok, c.wantErr)
 			}
 		})
 	}
@@ -174,6 +165,38 @@ func TestDetectSSHPortReportsFallbackDiagnostics(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name, child  string
+		includeFirst bool
+	}{
+		{"included listener before direct port", "ListenAddress 0.0.0.0:2222\n", true},
+		{"included listener after direct port", "ListenAddress 0.0.0.0:2222\n", false},
+		{"included second port", "Port 2222\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sshdCommand = filepath.Join(dir, "missing-sshd")
+			sshdConfigPath = filepath.Join(dir, "sshd_config")
+			child := filepath.Join(dir, "listener.conf")
+			if err := os.WriteFile(child, []byte(tc.child), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			include := "Include " + child + "\n"
+			const direct = "Port 2208\n"
+			config := direct + include
+			if tc.includeFirst {
+				config = include + direct
+			}
+			if err := os.WriteFile(sshdConfigPath, []byte(config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			port, err := DetectSSHPort()
+			if port != 2208 || err == nil || !strings.Contains(err.Error(), "Include") {
+				t.Fatalf("DetectSSHPort = (%d, %v), want port hint 2208 with an Include diagnostic", port, err)
+			}
+		})
+	}
+
 	t.Run("config parse failure is not disguised as port 22", func(t *testing.T) {
 		sshdCommand = filepath.Join(t.TempDir(), "missing-sshd")
 		sshdConfigPath = filepath.Join(t.TempDir(), "sshd_config")
@@ -214,6 +237,9 @@ func TestDetectSSHPortRejectsIncompleteListenerData(t *testing.T) {
 	oldCommand, oldConfig := sshdCommand, sshdConfigPath
 	t.Cleanup(func() { sshdCommand, sshdConfigPath = oldCommand, oldConfig })
 	for _, output := range []string{
+		"port 22\nlistenaddress\n",
+		"port 22\nlistenaddress 0.0.0.0:2222\nlistenaddress\n",
+		"port 2222\nport\n",
 		"port 22\nlistenaddress 0.0.0.0:2222\nlistenaddress not-an-address\n",
 		"port 22\nlistenaddress bad:xyz\n",
 		"port 2222\nport 2200\n",

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -138,6 +139,7 @@ func TestWriteAuthorizedKeysRefusesSymlink(t *testing.T) {
 	if err := os.Mkdir(sshDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	chownTestUserOrSkip(t, sshDir)
 	secret := filepath.Join(home, "secret")
 	if err := os.WriteFile(secret, []byte("ORIGINAL"), 0o600); err != nil {
 		t.Fatal(err)
@@ -145,8 +147,9 @@ func TestWriteAuthorizedKeysRefusesSymlink(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(sshDir, "authorized_keys")); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteAuthorizedKeys(home, testUID, testGID, []byte("PWNED\n")); err == nil {
-		t.Fatal("expected refusal for a symlinked authorized_keys")
+	err := WriteAuthorizedKeys(home, testUID, testGID, []byte("PWNED\n"))
+	if err == nil || !strings.Contains(err.Error(), "authorized_keys is not a safe regular file") {
+		t.Fatalf("expected refusal at the symlinked authorized_keys, got %v", err)
 	}
 	if b, _ := os.ReadFile(secret); string(b) != "ORIGINAL" {
 		t.Errorf("symlink was followed: secret = %q", b)

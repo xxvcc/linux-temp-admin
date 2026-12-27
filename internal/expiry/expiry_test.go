@@ -224,13 +224,21 @@ func TestDisplayIsUnambiguousAboutTheInstantTheTimerFiresOn(t *testing.T) {
 
 func TestParseDisplayAbsoluteDeadline(t *testing.T) {
 	want := time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC)
-	for _, value := range []string{"2026-09-26 12:00:00 UTC", "2026-09-26 20:00:00 +0800", "2026-09-26T12:00:00Z"} {
+	for _, value := range []string{
+		"2026-09-26 12:00:00 UTC", "2026-09-26 20:00:00 +0800", "2026-09-26T12:00:00Z",
+		"2026-09-26 08:30:00 -0330", "2026-09-26T17:45:00+05:45",
+		"2026-09-25T12:01:00-23:59", "2026-09-27 11:59:00 +2359",
+	} {
 		got, err := ParseDisplay(value)
 		if err != nil || !got.Equal(want) {
 			t.Errorf("ParseDisplay(%q) = %v, %v", value, got, err)
 		}
 	}
-	for _, value := range []string{"2026-09-26 12:00:00 CST", "2026-09-26 12:00:00", "none", "", "2026-02-30 12:00:00 UTC"} {
+	for _, value := range []string{
+		"2026-09-26 12:00:00 CST", "2026-09-26 12:00:00", "none", "", "2026-02-30 12:00:00 UTC",
+		"2026-09-26 20:00:00 +0860", "2026-09-26 20:00:00 -2400",
+		"2026-09-26T20:00:00-08:60", "2026-09-26T20:00:00+24:00",
+	} {
 		if _, err := ParseDisplay(value); err == nil {
 			t.Errorf("accepted unverifiable deadline %q", value)
 		}

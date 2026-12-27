@@ -110,7 +110,7 @@ func (m *Manager) Grant(user string) error {
 		// than swallowing it, because the caller must know a NOPASSWD grant may
 		// still be on disk and needs manual cleanup.
 		if rmErr := m.removeFile(path); rmErr != nil {
-			return fmt.Errorf("sudo policy did not take effect (%w) and rollback failed: %v; NOPASSWD drop-in may persist at %s", err, rmErr, path)
+			return fmt.Errorf("sudo policy did not take effect (%w) and rollback failed: %w; NOPASSWD drop-in may persist at %s", err, rmErr, path)
 		}
 		return fmt.Errorf("sudo policy did not take effect: %w", err)
 	}

@@ -46,7 +46,7 @@ func TestDoctorOrphanStageUsesConfiguredSudoersDirectory(t *testing.T) {
 	sudoersDir := filepath.Join(t.TempDir(), "missing-sudoers")
 	a.Sudoers = &sudoers.Manager{Dir: sudoersDir}
 
-	result := a.doctorOrphanedArtifacts()
+	result := a.doctorOrphanedArtifacts(doctorRegistryState{}, a.Scheduler.Inspect())
 	if result.status() != 0 {
 		t.Fatalf("unavailable sudoers directory status = %d, want warning-only status 0", result.status())
 	}
@@ -63,7 +63,7 @@ func TestDoctorOrphanStageReportsSafeConfiguredSudoersDirectory(t *testing.T) {
 	sudoersDir := t.TempDir()
 	a.Sudoers = &sudoers.Manager{Dir: sudoersDir}
 
-	result := a.doctorOrphanedArtifacts()
+	result := a.doctorOrphanedArtifacts(doctorRegistryState{}, a.Scheduler.Inspect())
 	if result.status() != 0 {
 		t.Fatalf("safe sudoers directory status = %d, want 0", result.status())
 	}
